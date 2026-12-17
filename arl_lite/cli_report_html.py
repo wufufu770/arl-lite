@@ -285,6 +285,126 @@ def generate_html_report(storage: "Storage", workspace: str, title: str = "ARL-L
     else:
         parts.append('  <div class="card"><h2>📝 Findings</h2><p class="muted">暂无发现</p></div>\n')
 
+    # =========================
+    # 数据源健康度(source_status 聚合)— 3 态纪律的可视面
+    # =========================
+    source_rows = storage.query("source_status", limit=10000)
+    by_source: dict[str, dict] = {}
+    for r in source_rows:
+        name = str(r.get("source_name") or "?")
+        agg = by_source.setdefault(name, {
+            "name": name, "calls": 0, "ok": 0, "fail": 0,
+            "found": 0, "duration": 0.0, "last_error": None,
+        })
+        agg["calls"] += 1
+        if r.get("ok"):
+            agg["ok"] += 1
+        else:
+            agg["fail"] += 1
+            # 最后一次错误:按行序取末次即可(同次任务内 append 序)
+            agg["last_error"] = (
+                f"[{r.get('error_type') or 'unknown'}] "
+                f"{(r.get('error_message') or '')[:120]}"
+            )
+        agg["found"] += int(r.get("found_count") or 0)
+        agg["duration"] += float(r.get("duration_seconds") or 0.0)
+    if by_source:
+        parts.append("""
+  <div class="card">
+    <h2>🩺 数据源健康度</h2>
+    <table>
+      <tr><th>数据源</th><th>调用</th><th>成功</th><th>失败</th><th>成功率</th><th>产出</th><th>总耗时</th><th>末次错误</th></tr>
+""")
+        for agg in sorted(by_source.values(), key=lambda a: (a["fail"], a["name"])):
+            ok_rate = agg["ok"] * 100.0 / agg["calls"] if agg["calls"] else 0.0
+            color = "#10b981" if ok_rate >= 90 else "#f59e0b" if ok_rate >= 60 else "#dc2626"
+            parts.append(
+                f'      <tr><td><code>{html.escape(agg["name"])}</code></td>'
+                f'<td>{agg["calls"]}</td><td>{agg["ok"]}</td><td>{agg["fail"]}</td>'
+                f'<td style="color:{color};font-weight:600">{ok_rate:.0f}%</td>'
+                f'<td>{agg["found"]}</td>'
+                f'<td>{agg["duration"]:.1f}s</td>'
+                f'<td class="muted">{html.escape(agg["last_error"] or "-")}</td></tr>\n'
+            )
+        parts.append("    </table>\n  </div>\n")
+    else:
+        parts.append('  <div class="card"><h2>🩺 数据源健康度</h2>'
+                     '<p class="muted">暂无数据源调用记录</p></div>\n')
+
+    # =========================
+    # 发现类型分布(横向条形,纯 CSS)
+    # =========================
+    from collections import Counter
+    type_counter = Counter(str(f.get("finding_type") or "?") for f in findings)
+    if type_counter:
+        max_n = max(type_counter.values())
+        parts.append("""
+  <div class="card">
+    <h2>📑 发现类型分布</h2>
+    <table>
+""")
+        for ftype, n in type_counter.most_common():
+            width = max(2, int(n * 200 / max_n))
+            parts.append(
+                f'      <tr><td style="width:180px">{html.escape(ftype)}</td>'
+                f'<td><div style="display:inline-block;height:14px;width:{width}px;'
+                f'background:#3b82f6;border-radius:3px"></div>'
+                f' <span class="muted">{n}</span></td></tr>\n'
+            )
+        parts.append("    </table>\n  </div>\n")
+
+    # =========================
+    # 资产明细(域名 / 站点 / 端口)
+    # =========================
+    domains = storage.query("domains", limit=10000)
+    sites_rows = storage.query("sites", limit=10000)
+    ports_rows = storage.query("ports", limit=10000)
+    parts.append("""
+  <div class="card">
+    <h2>🌍 资产明细</h2>
+    <div class="grid-2">
+      <div>
+        <h3>域名(前 50)</h3>
+        <p style="font-family:monospace;font-size:12px;line-height:1.7">
+""")
+    for d in domains[:50]:
+        parts.append(f'          {html.escape(str(d.get("domain") or "?"))}<br>\n')
+    if len(domains) > 50:
+        parts.append(f'          <span class="muted">... 共 {len(domains)} 个</span><br>\n')
+    if not domains:
+        parts.append('          <span class="muted">无</span>\n')
+    parts.append("""        </p>
+      </div>
+      <div>
+        <h3>站点(前 30)</h3>
+        <table>
+          <tr><th>URL</th><th>状态</th><th>标题</th></tr>
+""")
+    for s in sites_rows[:30]:
+        parts.append(
+            f'          <tr><td><code>{html.escape(str(s.get("url") or "?"))}</code></td>'
+            f'<td>{s.get("status_code") or "-"}</td>'
+            f'<td class="muted">{html.escape(str(s.get("title") or "-")[:60])}</td></tr>\n'
+        )
+    parts.append("""        </table>
+      </div>
+    </div>
+""")
+    open_ports = [p for p in ports_rows if (p.get("state") or "") == "open"]
+    parts.append("""    <h3>开放端口(前 40)</h3>
+    <p style="font-family:monospace;font-size:12px;line-height:1.7">
+""")
+    for p in open_ports[:40]:
+        parts.append(
+            f'          {html.escape(str(p.get("ip") or p.get("host") or "?"))}'
+            f':{p.get("port")}({html.escape(str(p.get("service") or "?"))})&nbsp;&nbsp;\n'
+        )
+    if not open_ports:
+        parts.append('          <span class="muted">无开放端口记录</span>\n')
+    parts.append("""    </p>
+  </div>
+""")
+
     # Footer
     parts.append(f"""
   <div class="footer">

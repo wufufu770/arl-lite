@@ -402,6 +402,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS findings_fts USING fts5(
 );
 
 -- FTS 触发器:同步主表增删改
+-- UPDATE 触发器用 UPDATE OF 收窄:只在全文列出现在 SET 里时才重建索引。
+-- 重扫热路径(upsert 的 DO UPDATE SET last_seen=...)不触碰全文列,
+-- 旧版全量 UPDATE 触发器让每次重扫都白做一次 FTS delete+insert。
+-- 老库迁移由 storage._migrate_fts_update_triggers 按需做(幂等),
+-- 这里保持 IF NOT EXISTS:多进程并发首次建库也不会撞 "already exists" 
 -- sites
 CREATE TRIGGER IF NOT EXISTS sites_ai AFTER INSERT ON sites BEGIN
     INSERT INTO sites_fts(rowid, url, title, tech) VALUES (new.id, new.url, new.title, new.tech);
@@ -409,7 +414,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS sites_ad AFTER DELETE ON sites BEGIN
     INSERT INTO sites_fts(sites_fts, rowid, url, title, tech) VALUES ('delete', old.id, old.url, old.title, old.tech);
 END;
-CREATE TRIGGER IF NOT EXISTS sites_au AFTER UPDATE ON sites BEGIN
+CREATE TRIGGER IF NOT EXISTS sites_au AFTER UPDATE OF url, title, tech ON sites BEGIN
     INSERT INTO sites_fts(sites_fts, rowid, url, title, tech) VALUES ('delete', old.id, old.url, old.title, old.tech);
     INSERT INTO sites_fts(rowid, url, title, tech) VALUES (new.id, new.url, new.title, new.tech);
 END;
@@ -421,7 +426,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS domains_ad AFTER DELETE ON domains BEGIN
     INSERT INTO domains_fts(domains_fts, rowid, domain) VALUES ('delete', old.id, old.domain);
 END;
-CREATE TRIGGER IF NOT EXISTS domains_au AFTER UPDATE ON domains BEGIN
+CREATE TRIGGER IF NOT EXISTS domains_au AFTER UPDATE OF domain ON domains BEGIN
     INSERT INTO domains_fts(domains_fts, rowid, domain) VALUES ('delete', old.id, old.domain);
     INSERT INTO domains_fts(rowid, domain) VALUES (new.id, new.domain);
 END;
@@ -435,7 +440,7 @@ CREATE TRIGGER IF NOT EXISTS findings_ad AFTER DELETE ON findings BEGIN
     INSERT INTO findings_fts(findings_fts, rowid, title, description, target, cve)
         VALUES ('delete', old.id, old.title, old.description, old.target, old.cve);
 END;
-CREATE TRIGGER IF NOT EXISTS findings_au AFTER UPDATE ON findings BEGIN
+CREATE TRIGGER IF NOT EXISTS findings_au AFTER UPDATE OF title, description, target, cve ON findings BEGIN
     INSERT INTO findings_fts(findings_fts, rowid, title, description, target, cve)
         VALUES ('delete', old.id, old.title, old.description, old.target, old.cve);
     INSERT INTO findings_fts(rowid, title, description, target, cve)

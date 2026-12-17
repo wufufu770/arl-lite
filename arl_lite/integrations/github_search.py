@@ -60,7 +60,9 @@ def search_github(
     params = {"q": query, "per_page": per_page}
     url = API_URL + "?" + urllib.parse.urlencode(params)
     headers = {
-        "Accept": "application/vnd.github+json",
+        # text-match 媒体类型才会在 items[].text_matches 里返回片段;
+        # 普通 +json 时该字段恒缺失,content 提取曾是死代码
+        "Accept": "application/vnd.github.text-match+json",
         "User-Agent": "arl-lite/0.5",
         "X-GitHub-Api-Version": "2022-11-28",
     }

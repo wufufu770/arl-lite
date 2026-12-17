@@ -19,7 +19,6 @@ import logging
 import re
 import socket
 import subprocess
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import AsyncIterator
 
 log = logging.getLogger("arl_lite.integrations.portscan")
@@ -74,47 +73,61 @@ COMMON_PORTS = {
 }
 
 
-def _probe_tcp(host: str, port: int, timeout: float) -> dict | None:
-    """同步 TCP connect 探测(单端口)"""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            err = s.connect_ex((host, port))
-            if err == 0:
-                return {
-                    "host": host,
-                    "port": port,
-                    "state": "open",
-                    "service": COMMON_PORTS.get(port, "unknown"),
-                }
-        return None
-    except (socket.timeout, socket.gaierror, ConnectionRefusedError, OSError):
-        return None
-
-
 async def scan_tcp(
     host: str,
     ports: list[int],
     timeout: float = DEFAULT_TIMEOUT,
     concurrency: int = DEFAULT_CONCURRENCY,
 ) -> AsyncIterator[dict]:
-    """纯 Python TCP connect 扫描
+    """纯 asyncio TCP connect 扫描(零线程)
+
+    旧实现 ThreadPoolExecutor + as_completed 有两层问题:
+    1. as_completed 的 __next__ 阻塞事件循环直到下一个 future 完成,
+       后面的 await wrap_future 拿到的已是完成态,"让出循环"从未发生;
+    2. 100 并发 = 100 个线程,2GB VPS 上纯浪费。
+
+    改为单线程事件循环 + Semaphore 限流:非阻塞 connect 由 loop 调度,
+    DNS 只解析一次(旧线程版每个端口重复走 getaddrinfo)。
 
     Yields:
         {host, port, state, service}
     """
     loop = asyncio.get_running_loop()
-    # 用 ThreadPoolExecutor 跑阻塞 socket(因为 socket.connect_ex 是阻塞)
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futures = {
-            pool.submit(_probe_tcp, host, port, timeout): port
-            for port in ports
-        }
-        for fut in as_completed(futures):
-            # wrap_future:等待期间让事件循环调度其他协程(旧写法冻结 loop)
-            r = await asyncio.wrap_future(fut)
-            if r is not None:
-                yield r
+
+    # 只解析一次(解析失败 → 无结果,与旧版每端口 gaierror→None 语义一致)
+    try:
+        infos = await loop.getaddrinfo(
+            host, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        addr = infos[0][4][0]
+    except socket.gaierror:
+        return
+
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _probe(port: int) -> dict | None:
+        async with sem:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setblocking(False)
+            except OSError:
+                return None
+            try:
+                await asyncio.wait_for(loop.sock_connect(sock, (addr, port)), timeout)
+                return {
+                    "host": host,
+                    "port": port,
+                    "state": "open",
+                    "service": COMMON_PORTS.get(port, "unknown"),
+                }
+            except (asyncio.TimeoutError, OSError):
+                return None
+            finally:
+                sock.close()
+
+    for coro in asyncio.as_completed([_probe(p) for p in ports]):
+        r = await coro
+        if r is not None:
+            yield r
 
 
 # ---------------- nmap wrapper(可选)----------------
@@ -194,6 +207,7 @@ async def scan(
     ports: str = "21,22,23,25,80,110,135,139,143,161,389,443,445,465,587,636,873,993,995,1080,1433,1521,2049,2181,3306,3389,3690,4444,5000,5432,5601,5900,5984,6379,7001,8000,8008,8080,8081,8443,8888,9000,9090,9200,9300,11211,27017,50070,61613",
     prefer: str = "auto",  # "auto" / "nmap" / "python"
     timeout_per_port: float = DEFAULT_TIMEOUT,
+    concurrency: int | None = None,  # None = scan_tcp 默认;edge 档传小值
 ) -> tuple[list[dict], str | None, str | None]:
     """端口扫描入口
 
@@ -215,7 +229,9 @@ async def scan(
     if prefer == "nmap":
         use_nmap = True
     elif prefer == "auto":
-        use_nmap = check_nmap()
+        # check_nmap 是 subprocess.run(--version,timeout=5):同步调用会冻结
+        # 事件循环最长 5s,挪进线程
+        use_nmap = await asyncio.to_thread(check_nmap)
 
     if use_nmap:
         try:
@@ -232,7 +248,8 @@ async def scan(
     # 纯 Python TCP connect 扫描
     try:
         results = []
-        async for r in scan_tcp(host, port_list, timeout=timeout_per_port):
+        async for r in scan_tcp(host, port_list, timeout=timeout_per_port,
+                                concurrency=concurrency or DEFAULT_CONCURRENCY):
             results.append(r)
         return results, None, None
     except Exception as e:

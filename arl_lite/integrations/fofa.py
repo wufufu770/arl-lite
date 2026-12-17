@@ -31,6 +31,23 @@ DEFAULT_TIMEOUT = 30
 DEFAULT_SIZE = 100
 
 
+def _norm_host(value: str, domain: str) -> str | None:
+    """FOFA host 字段 → 纯域名(去端口),非法/越界返回 None
+
+    顺序必须是"先去端口再校验":FOFA 的 host 通常是 `sub.example.com:8080`,
+    端口后缀合法。旧代码先 valid_hostname(拒绝冒号)再 split(":"),
+    所有带端口的记录被整行静默丢弃。
+    """
+    host = str(value).strip().lower()
+    if ":" in host:
+        host = host.split(":", 1)[0]
+    if not valid_hostname(host):
+        return None
+    if not host.endswith("." + domain) and host != domain:
+        return None
+    return host
+
+
 async def query_fofa(
     domain: str,
     api_key: str | None = None,
@@ -83,7 +100,10 @@ async def query_fofa(
         if e.code == 401 or e.code == 403:
             raise PermissionError(f"fofa: auth failed ({e.code})")
         if e.code == 429:
-            raise TimeoutError(f"fofa rate limited (429)")
+            # 旧代码这里抛 TimeoutError → error_type 被记成 "timeout",
+            # 与文件头"429 → rate_limit"的纪律矛盾;PermissionError 带上
+            # "rate limit" 字样,collect_subdomains 的字符串分级才能归到 rate_limit
+            raise PermissionError("fofa: rate limit (429)")
         if "timeout" in str(e).lower() or "timed out" in str(e).lower():
             raise TimeoutError(f"fofa timeout after {timeout}s")
         raise
@@ -116,12 +136,8 @@ async def query_fofa(
     for row in results:
         if not isinstance(row, (list, tuple)) or not row:
             raise ValueError("fofa: unexpected results row shape (expected non-empty list)")
-        host = str(row[0]).strip().lower()
-        if not valid_hostname(host):
-            continue
-        # 去掉端口
-        host = host.split(":")[0]
-        if not host.endswith("." + domain) and host != domain:
+        host = _norm_host(row[0], domain)
+        if host is None:
             continue
         if host in seen:
             continue
@@ -154,7 +170,5 @@ async def collect_subdomains(
     except ValueError as e:
         # 集成层对响应结构/JSON 的主动 raise → parse(不是 unknown)
         return [], str(e), "parse"
-    except PermissionError as e:
-        return [], str(e), "auth"
     except Exception as e:
         return [], f"{type(e).__name__}: {e}", "unknown"

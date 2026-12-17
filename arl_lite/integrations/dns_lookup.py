@@ -15,9 +15,11 @@ DNS 详细记录枚举 — 纯 stdlib(socket + struct)。
 from __future__ import annotations
 
 import logging
-import random
+import secrets
+import select
 import socket
 import struct
+import time
 from dataclasses import dataclass, field
 
 log = logging.getLogger("arl_lite.integrations.dns_lookup")
@@ -118,26 +120,167 @@ def _decode_name(data: bytes, offset: int) -> tuple[str, int]:
     return name, (original_offset if jumped else offset)
 
 
+def _resolve_server(server: str) -> tuple[str, int]:
+    """'host' / 'host:port' → (host, port),缺省端口 53
+
+    支持 host:port 是真实需求(本地 dnsmasq/unbound 常配自定义端口);
+    端口段不是纯数字时整体当 host(IPv6 字面量兼容,虽然本实现只走 IPv4)。
+    """
+    host, _, port = server.partition(":")
+    if port.isdigit():
+        return host, int(port)
+    return server, 53
+
+
 def _query(server: str, name: str, rtype: int, timeout: int = 5) -> tuple[bytes, int]:
-    """发 DNS query,返回 (raw response bytes, 发出的 txid)
+    """发单条 DNS query,返回 (raw response bytes, 发出的 txid)
 
     返回 txid 让调用方校验响应——不校验的话,同网段攻击者抢答伪造
-    响应即可投毒解析结果。
+    响应即可投毒解析结果。(lookup 的并发路径不用这里,单查保留给
+    调试/其他调用方)
     """
     # 构造 query
-    txid = random.randint(0, 0xFFFF)
+    txid = secrets.randbelow(0x10000)  # CSPRNG:同网段抢答防护依赖 txid 不可预测
     header = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0)  # 标准 query
     question = _encode_name(name) + struct.pack(">HH", rtype, CLASS_IN)
     pkt = header + question
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
+    host, port = _resolve_server(server)
     try:
-        sock.sendto(pkt, (server, 53))
+        sock.sendto(pkt, (host, port))
         resp, _ = sock.recvfrom(4096)
         return resp, txid
     finally:
         sock.close()
+
+
+def _query_tcp(server: str, name: str, rtype: int, timeout: float = 5) -> bytes | None:
+    """TCP 重试(UDP 响应 TC=1 被截断时)
+
+    DNS over TCP:2 字节长度前缀 + 报文;收到长度前缀后读满整个消息。
+    失败返回 None(TCP 不通时保留 UDP 截断结果,别把记录弄丢)。
+    """
+    txid = secrets.randbelow(0x10000)  # CSPRNG:同网段抢答防护依赖 txid 不可预测
+    header = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    question = _encode_name(name) + struct.pack(">HH", rtype, CLASS_IN)
+    pkt = struct.pack(">H", len(header + question)) + header + question
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(max(0.1, timeout))
+    host, port = _resolve_server(server)
+    try:
+        sock.connect((host, port))
+        sock.sendall(pkt)
+        buf = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) >= 2:
+                (msg_len,) = struct.unpack(">H", buf[:2])
+                if len(buf) >= 2 + msg_len:
+                    return buf[2:2 + msg_len]
+        return None
+    except (OSError, socket.timeout):
+        return None
+    finally:
+        sock.close()
+
+
+def _lookup_concurrent(server: str, name: str, timeout: float,
+                       rtypes: list[tuple[int, str]]) -> tuple[dict[str, list[DNSRecord]], list[str]]:
+    """单 UDP socket 并发查询:全部 rtype 一次发出,select 循环按 TXID 收配
+
+    - 墙钟时间从 7×timeout(串行)压到 ≈1×timeout
+    - 1/3 处对未应答查询重传一次(路由器丢包常见,免费换可靠性)
+    - TC=1(截断,大 TXT 响应常见)→ TCP 重试拿完整响应(旧版直接解析
+      截断包,TXT 会被静默剪断)
+    - 响应必须命中已知 TXID 才被接受(同网段投毒防线,旧版同语义)
+    """
+    used_txids: set[int] = set()
+    pending: dict[int, tuple[bytes, int, str]] = {}  # txid → (pkt, rtype_int, rtype_name)
+    for rtype_int, rtype_name in rtypes:
+        while True:
+            txid = secrets.randbelow(0x10000)  # CSPRNG:同网段抢答防护依赖 txid 不可预测
+            if txid not in used_txids:
+                used_txids.add(txid)
+                break
+        header = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+        question = _encode_name(name) + struct.pack(">HH", rtype_int, CLASS_IN)
+        pending[txid] = (header + question, rtype_int, rtype_name)
+
+    records_by_type: dict[str, list[DNSRecord]] = {}
+    errors: list[str] = []
+    truncated: list[tuple[str, int]] = []  # (rtype_name, rtype_int) 需 TCP 重试
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    host, port = _resolve_server(server)
+    start = time.monotonic()
+    deadline = start + timeout
+    next_retry = start + timeout / 3
+    retried = False
+    try:
+        for pkt, _rt, _rn in pending.values():
+            sock.sendto(pkt, (host, port))
+
+        while pending:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            wait = min(next_retry, deadline) - now
+            ready, _, _ = select.select([sock], [], [], max(0.0, wait))
+            if ready:
+                try:
+                    data, _addr = sock.recvfrom(65535)
+                except OSError:
+                    continue
+                if len(data) < 12:
+                    continue
+                (txid,) = struct.unpack(">H", data[:2])
+                entry = pending.get(txid)
+                if entry is None:
+                    continue  # 未知 TXID = 抢答/陈包,丢弃
+                _pkt, rtype_int, rtype_name = entry
+                del pending[txid]
+                flags = struct.unpack(">H", data[2:4])[0]
+                if flags & 0x0200:  # TC=1 截断
+                    truncated.append((rtype_name, rtype_int))
+                    continue
+                rcode, _ancount, recs = _parse_response(data)
+                if rcode != 0:
+                    errors.append(f"{rtype_name}: rcode={rcode}")
+                    continue
+                records_by_type[rtype_name] = recs
+            elif not retried and now >= next_retry:
+                # 中点重传:仍 pending 的补发一次(TXID 不变,映射不乱)
+                retried = True
+                next_retry = deadline + 1.0  # 只重传一次
+                for pkt, _rt, _rn in pending.values():
+                    sock.sendto(pkt, (host, port))
+            # select 空转到 deadline 由循环头的 now>=deadline 兜住
+
+        # TC 截断 → TCP 重试(用剩余预算;拿不到就如实报错)
+        for rtype_name, rtype_int in truncated:
+            remain = deadline - time.monotonic()
+            data = _query_tcp(server, name, rtype_int, timeout=max(0.5, remain))
+            if data is None:
+                errors.append(f"{rtype_name}: truncated (TC=1) and TCP retry failed")
+                continue
+            rcode, _ancount, recs = _parse_response(data)
+            if rcode != 0:
+                errors.append(f"{rtype_name}: rcode={rcode} (tcp)")
+                continue
+            records_by_type[rtype_name] = recs
+
+        # 超时无应答的查询,如实记录
+        for _txid, (_pkt, _rt, rtype_name) in pending.items():
+            errors.append(f"{rtype_name}: timeout")
+    finally:
+        sock.close()
+    return records_by_type, errors
 
 
 def _parse_response(data: bytes) -> tuple[int, int, list[DNSRecord]]:
@@ -275,25 +418,16 @@ def lookup(name: str, server: str | None = None, timeout: int = 5) -> dict:
         (RTYPE_TXT, "TXT"), (RTYPE_SOA, "SOA"),
         (RTYPE_CNAME, "CNAME"),
     ]
-    errors = []
-    for rtype, name_str in rtypes:
-        try:
-            data, sent_txid = _query(server, name, rtype, timeout=timeout)
-            # TXID 不匹配 = 抢答/伪造包,丢弃(同网段投毒防线)
-            if len(data) >= 2 and struct.unpack(">H", data[:2])[0] != sent_txid:
-                errors.append(f"{name_str}: txid mismatch (spoofed response dropped)")
-                continue
-            rcode, ancount, records = _parse_response(data)
-            if rcode != 0:
-                errors.append(f"{name_str}: rcode={rcode}")
-                continue
-            for r in records:
-                if r.rtype_name in result:
-                    result[r.rtype_name].append(r.to_dict())
-        except socket.timeout:
-            errors.append(f"{name_str}: timeout")
-        except Exception as e:
-            errors.append(f"{name_str}: {type(e).__name__}: {e}")
+    # 旧版串行:7 类记录逐条查,墙钟 7×timeout;并发路径一次全发,
+    # 单 socket select 收配,墙钟 ≈1×timeout
+    try:
+        records_by_type, errors = _lookup_concurrent(server, name, timeout, rtypes)
+    except Exception as e:
+        return {"_status": f"error: {type(e).__name__}: {e}",
+                "A": [], "AAAA": [], "NS": [], "MX": [],
+                "TXT": [], "SOA": [], "CNAME": []}
+    for rtype_name, recs in records_by_type.items():
+        result[rtype_name] = [r.to_dict() for r in recs]
     if errors and not any(result.values()):
         result["_status"] = f"error: {'; '.join(errors)}"
     else:
