@@ -26,8 +26,11 @@ from typing import Any
 
 # 让 from arl_lite import ... 能用
 from . import __version__
+from .brand import BANNER, NAME, NAME_ZH, TAGLINE
 from .db.storage import Storage, get_default_workspace_root
 from .core.task_runner import TaskRunner
+from .core.profiles import get_profile
+from .core.resource_guard import ResourceGuard
 from .core.signal_handler import GracefulShutdown
 from .modules.registry import discover_modules
 
@@ -159,6 +162,12 @@ def _md_cell(v) -> str:
 # 子命令
 # ============================================
 
+def _fingerprint_rule_cache() -> dict:
+    """指纹编译缓存(dict)——看门狗软水位收缩对象,重建只花一次冷编译"""
+    from .core import fingerprint_engine
+    return getattr(fingerprint_engine, "_RULE_CODE", {})
+
+
 def cmd_run(args) -> int:
     """跑一个扫描任务"""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -174,8 +183,37 @@ def cmd_run(args) -> int:
         print("[!] target contains null byte", file=sys.stderr)
         return 2
 
-    storage = Storage(workspace=args.workspace)
-    runner = TaskRunner(storage=storage, workspace_id=storage.workspace_id)
+    # 资源档位(未知名在此报错并列出可选档)
+    try:
+        profile = get_profile(getattr(args, "profile", None))
+    except ValueError as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 2
+
+    storage = Storage(workspace=args.workspace, tuning=profile.storage_tuning())
+    # 内存看门狗:仅当档位低于本机可用时才有意义;default 档不设限(行为不变)。
+    # 阈值取"本机内存"查不到就退回档位内存下限(提示值,如实打印来源)。
+    guard = None
+    try:
+        with open("/proc/meminfo", "rb") as f:
+            for line in f:
+                if line.startswith(b"MemTotal:"):
+                    total_mb = int(line.split()[1]) // 1024
+                    break
+            else:
+                total_mb = None
+    except OSError:
+        total_mb = None
+    if profile.name != "default" or (total_mb is not None and total_mb <= 2048):
+        # 软水位 70% / 硬顶 90%(留 10% 给系统,不硬闯 OOM)
+        cap = total_mb if total_mb is not None else 2048
+        guard = ResourceGuard(
+            soft_mb=cap * 0.70, hard_mb=cap * 0.90,
+            caches=[_fingerprint_rule_cache()],
+        )
+
+    runner = TaskRunner(storage=storage, workspace_id=storage.workspace_id,
+                        profile=profile, guard=guard)
 
     # SIGTERM 优雅停止
     shutdown = GracefulShutdown(runner)
@@ -198,9 +236,19 @@ def cmd_run(args) -> int:
     else:
         modules = ["subfinder", "crtsh"]  # 默认
 
+    # edge 档不拉 nuclei 子进程(几百 MB 级),选了就诚实告知后果
+    if not profile.nuclei_default and "nuclei" in modules:
+        print("[!] profile=edge: nuclei 子进程内存占用大,建议去掉,"
+              "或接受可能触及硬顶被看门狗拦下", file=sys.stderr)
+
+    print(BANNER.strip())
+    print()
     print(f"[+] workspace: {args.workspace}")
     print(f"[+] target: {args.target}")
     print(f"[+] modules: {modules}")
+    print(f"[+] profile: {profile.name}({profile.desc}, 内存下限 {profile.memory_floor},"
+          f" 端口并发 {profile.port_concurrency}, 爬虫 {profile.crawler_max_pages} 页,"
+          f" SQLite cache {profile.sqlite_cache_kb}KB/mmap {profile.sqlite_mmap_mb}MB)")
     print()
 
     async def _go():
@@ -227,6 +275,31 @@ def cmd_run(args) -> int:
             mark = "✓" if src.ok else "✗"
             extra = f" ({src.error})" if src.error else ""
             print(f"    {mark} {src.source}: {len(src.data)} found in {src.duration:.1f}s{extra}")
+
+    # 交互升级:收尾给"严重度分布 + 下一步"摘要(cron/人都能一眼读)
+    try:
+        _sev = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+        for row in storage.query("findings", limit=10000):
+            s = str(row.get("severity") or "info").lower()
+            _sev[s if s in _sev else "info"] += 1
+        if any(_sev.values()):
+            print()
+            parts = [f"{k}:{v}" for k, v in _sev.items() if v]
+            print(f"[i] findings 逐级分布: {'  '.join(parts)}")
+            if _sev["critical"] or _sev["high"]:
+                top = [f"{r.get('title')}@{str(r.get('target'))[:40]}"
+                       for r in storage.query(
+                           "findings",
+                           filter_sql="severity in ('critical','high')",
+                           limit=5)]
+                print("[!] 高危速览:")
+                for t in top:
+                    print(f"    - {t}")
+    except Exception as e:  # 摘要失败不影响任务本身,降级为不打
+        log.debug(f"summary skipped: {e}")
+    print()
+    print(f"[i] 下一步: {Path(sys.argv[0]).name} export html -w {args.workspace}"
+          f" -o {args.workspace}_report.html   # 生成单文件 HTML 报告")
 
     # 退出码:任一源成功即 0(部分降级 ≠ 全盘失败,cron/脚本才好判断);
     # 全部失败(或没跑成任何源)才非零
@@ -697,6 +770,53 @@ def cmd_notify_test(args) -> int:
     return 1
 
 
+def cmd_notify_config_set(args) -> int:
+    """持久化 webhook 配置(watch start 会加载)"""
+    from .notify import WebhookConfig, save_webhook_config
+    try:
+        cfg = WebhookConfig(
+            url=args.url or "",
+            provider=args.provider,
+            min_severity=args.min_severity,
+            timeout=args.timeout,
+            enabled=not args.disable,
+        )
+    except ValueError as e:
+        print(f"[!] config error: {e}", file=sys.stderr)
+        return 2
+    path = save_webhook_config(cfg)
+    print(f"[+] webhook config saved: {path}")
+    print(f"    provider={cfg.provider} min_severity={cfg.min_severity} enabled={cfg.enabled}")
+    if cfg.provider != "local":
+        print(f"    url: {cfg.url}")
+    print("[i] 'arl-lite watch start' 现在会按此配置发告警")
+    return 0
+
+
+def cmd_notify_config_show(args) -> int:
+    """查看持久化的 webhook 配置"""
+    from .notify import load_webhook_config
+    cfg = load_webhook_config()
+    if cfg is None:
+        print("[i] no persisted webhook config (use 'arl-lite notify config set' to save one)")
+        return 0
+    print(f"[i] persisted webhook config:")
+    print(f"    provider={cfg.provider} min_severity={cfg.min_severity} enabled={cfg.enabled} timeout={cfg.timeout}s")
+    if cfg.provider != "local":
+        print(f"    url: {cfg.url}")
+    return 0
+
+
+def cmd_notify_config_clear(args) -> int:
+    """清除持久化的 webhook 配置"""
+    from .notify import clear_webhook_config
+    if clear_webhook_config():
+        print("[+] webhook config cleared")
+        return 0
+    print("[i] no persisted webhook config")
+    return 0
+
+
 def cmd_watch_add(args) -> int:
     """添加 watch target"""
 
@@ -790,7 +910,17 @@ def cmd_watch_start(args) -> int:
         return 1
 
     storage = Storage(workspace=getattr(args, "workspace", "default"))
-    w = Watcher(storage)
+    # webhook 接线:加载 notify config set 持久化的配置。
+    # 旧版这里从不传 webhook_config,且配置无处持久化,watch 模式的告警
+    # 整条链路是断的(永远发不出通知)。
+    from .notify import load_webhook_config
+    webhook_cfg = load_webhook_config()
+    if webhook_cfg is not None and webhook_cfg.enabled:
+        print(f"[i] webhook: {webhook_cfg.provider} min_severity={webhook_cfg.min_severity}")
+    else:
+        webhook_cfg = None
+        print("[i] webhook: 未配置('arl-lite notify config set' 可持久化,watch 告警需要它)")
+    w = Watcher(storage, webhook_config=webhook_cfg)
     skipped = 0
     for t in targets_data:
         # 历史坏 entry(如空 target)跳过并告警,不中断整个 watch
@@ -857,8 +987,11 @@ def cmd_tools_check(args) -> int:
 
 
 def cmd_version(args) -> int:
-    print(f"arl-lite {__version__}")
+    from .brand import NAME, NAME_ZH, TAGLINE
+    print(f"{NAME} {NAME_ZH} {__version__}")
+    print(TAGLINE)
     print(f"Python {sys.version.split()[0]}")
+    print(f"profiles: default(≥1.5GB) / vps(512MB~1.5GB) / edge(≥128MB)")
     return 0
 
 
@@ -876,7 +1009,7 @@ def cmd_mcp(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="arl-lite",
-        description="灯塔 ARL 降级增强版:2G 内存友好的资产侦察工具",
+        description=f"{NAME} {NAME_ZH} {__version__} · {TAGLINE} · 2G 内存友好",
     )
     p.add_argument("--log-level", default="INFO", help="日志级别(默认: INFO)")
     # 注:--workspace 不放全局,放每个子命令里,避免 argparse 冲突
@@ -889,6 +1022,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("-t", "--target", required=True, help="目标(域名/IP/URL)")
     pr.add_argument("-m", "--modules", help="模块列表(逗号分隔,默认: subfinder,crtsh)")
     pr.add_argument("-p", "--preset", help="preset 名(Phase 2 实现)")
+    pr.add_argument("--profile", choices=["default", "vps", "edge"], default=None,
+                    help="资源档位: default(≥1.5GB)/vps(512MB~1.5GB)/edge(128MB 小机)")
     pr.add_argument("-w", "--workspace", help="工作空间名(可放在 run 后面,等同于全局 --workspace)", default="default")
     pr.set_defaults(func=cmd_run)
 
@@ -1099,6 +1234,21 @@ def build_parser() -> argparse.ArgumentParser:
     pnft.add_argument("--min-severity", default="info", choices=["info", "low", "medium", "high", "critical"])
     pnft.add_argument("--timeout", type=int, default=10)
     pnft.set_defaults(func=cmd_notify_test)
+
+    pnfc = pnf_sub.add_parser("config", help="持久化 webhook 配置(watch start 加载)")
+    pnfc_sub = pnfc.add_subparsers(dest="notify_config_cmd", required=True)
+    pnfs = pnfc_sub.add_parser("set", help="保存配置")
+    pnfs.add_argument("--url", required=True, help="webhook URL(ntfy/Slack/自建)")
+    pnfs.add_argument("--provider", default="generic", choices=["generic", "ntfy", "slack", "local"])
+    pnfs.add_argument("--min-severity", default="high", choices=["info", "low", "medium", "high", "critical"],
+                      help="告警阈值(默认 high;想收任务完成通知用 info)")
+    pnfs.add_argument("--timeout", type=int, default=10)
+    pnfs.add_argument("--disable", action="store_true", help="保存为禁用状态")
+    pnfs.set_defaults(func=cmd_notify_config_set)
+    pnfw = pnfc_sub.add_parser("show", help="查看已保存配置")
+    pnfw.set_defaults(func=cmd_notify_config_show)
+    pnfx = pnfc_sub.add_parser("clear", help="清除已保存配置")
+    pnfx.set_defaults(func=cmd_notify_config_clear)
 
     # watch (v0.7)
     pwa = sub.add_parser("watch", help="持续监控 / Watch 模式")

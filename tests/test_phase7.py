@@ -370,15 +370,16 @@ def test_watcher_to_dict():
 
 
 def test_17_modules():
-    print("\n[12] 17 modules 注册")
+    print("\n[12] 21 modules 注册(17 原有 + 4 能力包)")
     from arl_lite.modules.registry import discover_modules
     registry = discover_modules()
-    if len(registry) == 17:
-        ok(f"已注册 17 module")
+    if len(registry) == 21:
+        ok(f"已注册 21 module")
     else:
         fail(f"实际 {len(registry)}")
 
-    for m in ["dns", "whois", "dirscan", "nuclei", "github", "portscan", "fingerprint"]:
+    for m in ["dns", "whois", "dirscan", "nuclei", "github", "portscan", "fingerprint",
+              "crawler", "tls_cert", "takeover", "exposure"]:
         if m in registry:
             ok(f"  含 {m}")
         else:

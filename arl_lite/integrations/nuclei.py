@@ -13,12 +13,19 @@ nuclei 协议:
 """
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
 import logging
 import shlex
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 log = logging.getLogger("arl_lite.integrations.nuclei")
+
+# nuclei 单次最长跑 300s:放独立 2 线程小池,不占默认执行器
+# (默认池只有 min(32, cpu+4) 个线程,被 300s 子进程占住会饿死其他模块)
+_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nuclei")
 
 
 def run_nuclei(
@@ -79,6 +86,30 @@ def run_nuclei(
         except json.JSONDecodeError:
             log.debug(f"nuclei output not JSON: {line[:80]}")
     return results
+
+
+async def run_nuclei_async(
+    target: str,
+    timeout: int = 300,
+    severity: str = "info,low,medium,high,critical",
+    tags: str = "",
+    templates: str = "",
+) -> list[dict]:
+    """run_nuclei 的异步包装(subprocess.run 同步阻塞最长 300s,不能占事件循环)"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _POOL,
+        functools.partial(
+            run_nuclei, target, timeout=timeout, severity=severity,
+            tags=tags, templates=templates,
+        ),
+    )
+
+
+async def scan_with_templates_async(target: str, templates: list[dict]) -> list[dict]:
+    """scan_with_templates 的异步包装(22 模板 × 10s 同步 HTTP,同理)"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_POOL, scan_with_templates, target, templates)
 
 
 # =========================

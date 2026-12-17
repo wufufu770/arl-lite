@@ -1,15 +1,19 @@
-.PHONY: help install test test1 test2 test3 test-edge test-concurrency clean run query stats version tools correlate monitor risk tui all-in-one
+.PHONY: help install test test1 test2 test3 test-edge test-concurrency test-fixes test-capabilities test-resources clean run query stats version tools correlate monitor risk tui all-in-one
 
 help:
-	@echo "arl-lite Makefile v0.7.8"
+	@echo "arl-lite Makefile v0.7.9"
 	@echo ""
 	@echo "  make install        安装 arl-lite 本体"
-	@echo "  make test           跑全部 9 套测试(phase1-7 + edge + concurrency)"
+	@echo "  make test           跑全部 12 套测试(phase1-7 + fixes + capabilities"
+	@echo "                      + resources + edge + concurrency)"
 	@echo "  make test1          Phase 1 基础测试"
 	@echo "  make test2          Phase 2 集成测试(需网络)"
 	@echo "  make test3          Phase 3 关联/监控/调度/TUI/风险"
 	@echo "  make test-edge      边界测试"
 	@echo "  make test-concurrency  并发测试"
+	@echo "  make test-fixes     bug 回归(外部审查确认项)"
+	@echo "  make test-capabilities  能力包(crawler/tls/takeover/exposure,109 检查)"
+	@echo "  make test-resources 资源档位/看门狗/robots/品牌"
 	@echo "  make clean          清理缓存文件(不动数据)"
 	@echo "  make clean-data     删除全部 workspace 数据(危险,需确认)"
 	@echo "  make all-in-one     端到端真实网络验证"
@@ -17,7 +21,16 @@ help:
 install:
 	bash install.sh
 
-test: test1 test2 test3 test4 test5 test6 test7 test-edge test-concurrency
+test: test1 test2 test3 test4 test5 test6 test7 test-fixes test-capabilities test-resources test-edge test-concurrency
+
+test-fixes:
+	PYTHONPATH=. python3 tests/test_fixes.py
+
+test-capabilities:
+	PYTHONPATH=. python3 tests/test_capabilities.py
+
+test-resources:
+	PYTHONPATH=. python3 tests/test_resources.py
 
 test1:
 	PYTHONPATH=. python3 tests/test_phase1.py

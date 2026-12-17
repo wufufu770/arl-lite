@@ -14,6 +14,8 @@ import threading
 from datetime import datetime
 
 from .base_module import BaseModule, ModuleResult
+from .profiles import ResourceProfile, get_profile
+from .resource_guard import ResourceGuard
 from ..db.storage import Storage
 from ..modules.registry import discover_modules
 
@@ -29,9 +31,14 @@ class TaskRunner:
         result = await runner.run(target="example.com", modules=["subfinder", "crtsh"])
     """
 
-    def __init__(self, storage: Storage, workspace_id: int):
+    def __init__(self, storage: Storage, workspace_id: int,
+                 profile: ResourceProfile | None = None,
+                 guard: ResourceGuard | None = None):
         self.storage = storage
         self.workspace_id = workspace_id
+        # 资源档位 + 内存看门狗(小内存机器先于系统 OOM 主动降速)
+        self.profile = profile or get_profile(None)
+        self.guard = guard
         self.current_task_id: int = 0
         self._modules: list[BaseModule] = []
         self._stop_requested = threading.Event()
@@ -132,11 +139,29 @@ class TaskRunner:
                 if mod.should_stop():
                     log.warning(f"task {task_id} stopped before {mod.name}")
                     return None
+                # 看门狗:超硬顶拒绝启动新模块(诚实报错,不硬闯 OOM)
+                if self.guard is not None:
+                    allowed, rss, reason = self.guard.check()
+                    if not allowed:
+                        err = (f"[resource-guard] skip {mod.name}: {reason}"
+                               f" (profile={self.profile.name})")
+                        log.warning(err)
+                        return ModuleResult(
+                            success=False, target=target, found=0,
+                            duration_seconds=0, errors=[err],
+                            sources=[], metadata={"resource_blocked": True},
+                        )
                 try:
                     log.info(f"[{mod.name}] running on {target}...")
                     await mod.setup()
-                    result = await mod.run(target)
+                    # profile 注入:各模块按需取(并发/预算/子进程开关)
+                    result = await mod.run(target, profile=self.profile)
                     await mod.teardown()
+                    if self.guard is not None:
+                        trimmed, rss = self.guard.maybe_trim()
+                        if trimmed:
+                            log.info(f"[resource-guard] soft watermark crossed "
+                                     f"({rss:.1f}MB), trimmed caches")
                     log.info(
                         f"[{mod.name}] done: found={result.found} "
                         f"duration={result.duration_seconds:.1f}s errors={len(result.errors)}"

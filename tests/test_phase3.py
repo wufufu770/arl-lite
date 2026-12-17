@@ -276,18 +276,18 @@ def test_tui_render():
     with tempfile.TemporaryDirectory() as td:
         s = Storage("tui-test", td)
         screen = MainScreen(s)
-        assert len(screen.items) == 12, f"应有 12 菜单,实际 {len(screen.items)}"
-        ok(f"主菜单 12 项:{[label for label, _ in screen.items]}")
+        assert len(screen.items) == 14, f"应有 14 菜单,实际 {len(screen.items)}"
+        ok(f"主菜单 14 项:{[label for label, _ in screen.items]}")
 
         # 测试 render 输出(不卡 stdin)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             screen.render()
         output = buf.getvalue()
-        assert "arl-lite" in output
+        assert "Litehouse" in output  # 品牌化后 header 用 brand.NAME
         assert "资产概览" in output
         assert "[12]" in output
-        ok("render 输出含标题 + 12 个菜单项")
+        ok("render 输出含品牌标题 + 菜单项")
 
         # colorize
         assert colorize("test", "red").startswith("\033[")

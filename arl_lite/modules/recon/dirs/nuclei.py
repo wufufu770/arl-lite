@@ -10,13 +10,16 @@ Nuclei 集成 — 调外部 nuclei binary(如果装了),否则 fallback 到模�
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
 import time
 
 from ....core.base_module import BaseModule, ModuleResult
-from ....integrations.nuclei import run_nuclei, BUILTIN_TEMPLATES, scan_with_templates
+from ....integrations.nuclei import (
+    run_nuclei_async, BUILTIN_TEMPLATES, scan_with_templates_async,
+)
 
 log = logging.getLogger("arl_lite.modules.nuclei")
 
@@ -48,7 +51,7 @@ class NucleiModule(BaseModule):
                 # 引发对目标的二次扫描(旧版把入库循环也包进 try,
                 # matched_at:null 就切换到内建模板重扫,产出混杂结果)
                 results = [
-                    r for r in run_nuclei(
+                    r for r in await run_nuclei_async(
                         target, timeout=timeout, severity=severity,
                         tags=tags, templates=templates,
                     )
@@ -81,7 +84,7 @@ class NucleiModule(BaseModule):
 
         # 2. fallback:内建模板
         log.info(f"using built-in templates fallback for {target}")
-        results = scan_with_templates(target, BUILTIN_TEMPLATES)
+        results = await scan_with_templates_async(target, BUILTIN_TEMPLATES)
         for r in results:
             self.storage.add_finding(
                 task_id=self.task_id,

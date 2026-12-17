@@ -9,6 +9,7 @@ DNS 详细记录枚举 module。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -36,7 +37,11 @@ class DNSModule(BaseModule):
         timeout = int(kwargs.get("timeout", 5))
 
         try:
-            result = lookup(target_domain, server=dns_server, timeout=timeout)
+            # lookup 内部已是单 socket 7 类记录并发(WP5),同步 select 循环:
+            # 入线程跑,事件循环不冻结
+            result = await asyncio.to_thread(
+                lookup, target_domain, server=dns_server, timeout=timeout,
+            )
         except Exception as e:
             log.exception(f"dns lookup failed: {e}")
             return ModuleResult(

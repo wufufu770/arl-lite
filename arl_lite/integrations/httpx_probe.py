@@ -18,7 +18,7 @@ import re
 import urllib.request
 import urllib.error
 import ssl
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncIterator
 from .portscan import COMMON_PORTS
 
@@ -215,39 +215,53 @@ async def probe(
     """
     schemes = schemes or ["http", "https"]
     ports = ports or [80, 443, 8080, 8443]
+    # 入口硬化:只接受裸 host(IP/域名),拒绝内嵌 scheme/userinfo/空白/
+    # 路径的"目标串"——把可探测面收窄到 http(s)://host:port,杜绝对内网
+    # file:/unix:/自定义 scheme 的任何间接构造(SSRF 面按产品语义收敛)
+    host = str(host).strip()
+    if (not host or "://" in host or "@" in host or "/" in host
+            or any(c.isspace() for c in host)):
+        raise ValueError(f"httpx_probe: invalid target host: {host!r}")
     targets = _build_targets(host, ports, schemes)
     if not targets:
         log.debug(f"httpx_probe: no web-like ports for {host}")
         return
 
     loop = asyncio.get_running_loop()
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futures = {pool.submit(_do_request, url, timeout): (url, h, p)
-                   for url, h, p in targets}
-        for fut in as_completed(futures):
-            url, h, p = futures[fut]
-            # wrap_future 让事件循环在等待时能调度其他协程;
-            # 旧的 await loop.run_in_executor(None, fut.result) 会阻塞整个
-            # loop(实测冻结 2s+),gather 里其他模块全部停摆
-            r = await asyncio.wrap_future(fut)
-            if r.get("error") and not r.get("status"):
-                # 网络错(无响应)
-                continue
-            # HTTP 错(4xx/5xx)也算"站点存活",保留
-            body = r.get("body", "")
-            title = _extract_title(body) if body else ""
-            tech = _extract_tech(r)
-            scheme = url.split("://")[0]
-            yield {
-                "url": url,
-                "tls_verified": r.get("tls_verified"),
-                "host": h,
-                "port": p,
-                "scheme": scheme,
-                "status": r.get("status", 0),
-                "title": title,
-                "server": r.get("server", ""),
-                "tech": tech,
-                "content_length": r.get("content_length", 0),
-                "content_type": r.get("content_type", ""),
-            }
+
+    # urllib(带 TLS 校验降级逻辑)保留在线程里,但等待必须发生在事件循环侧:
+    # run_in_executor 返回 asyncio future,as_completed 逐个 await 时真正让出;
+    # 旧写法 concurrent.futures.as_completed 的 __next__ 阻塞 loop,
+    # 后面 wrap_future 拿到的已是完成态,"让出"从未发生(实测冻结 2s+)。
+    # 池不放 with 块里:__exit__ = shutdown(wait=True),生成器被 GC 关闭时
+    # 又会阻塞 loop;改为 finally 里 wait=False + cancel_futures。
+    pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="httpx")
+
+    async def _one(url: str, h: str, p: int) -> dict | None:
+        r = await loop.run_in_executor(pool, _do_request, url, timeout)
+        if r.get("error") and not r.get("status"):
+            # 网络错(无响应)
+            return None
+        # HTTP 错(4xx/5xx)也算"站点存活",保留
+        body = r.get("body", "")
+        return {
+            "url": url,
+            "tls_verified": r.get("tls_verified"),
+            "host": h,
+            "port": p,
+            "scheme": url.split("://")[0],
+            "status": r.get("status", 0),
+            "title": _extract_title(body) if body else "",
+            "server": r.get("server", ""),
+            "tech": _extract_tech(r),
+            "content_length": r.get("content_length", 0),
+            "content_type": r.get("content_type", ""),
+        }
+
+    try:
+        for aw in asyncio.as_completed([_one(url, h, p) for url, h, p in targets]):
+            row = await aw
+            if row is not None:
+                yield row
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)

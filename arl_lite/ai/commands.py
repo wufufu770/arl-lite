@@ -99,7 +99,10 @@ def cmd_ai_ask(args, storage: "Storage | None" = None) -> int:
         print(f"[!] AI call failed: {result.error_type}: {result.error}", file=sys.stderr)
         print(f"[i] using offline fallback:\n")
         print(fallback_ask(question, data))
-        return 1
+        # fallback 已产出完整可用输出 = 降级成功,exit 0
+        # (与"未配置→fallback"分支及 CLI"有输出即成功"口径一致;
+        #  旧实现 return 1,cron 会把成功的降级查询当失败告警)
+        return 0
 
     print(f"[i] {result.provider}/{result.model} ({result.duration_ms}ms, "
           f"tokens: in={result.tokens_in} out={result.tokens_out})")
@@ -142,7 +145,7 @@ def cmd_ai_report(args, storage: "Storage | None" = None) -> int:
         print(f"[!] AI call failed: {result.error_type}: {result.error}", file=sys.stderr)
         print(f"[i] using offline fallback:\n")
         print(fallback_report(data))
-        return 1
+        return 0  # 同 cmd_ai_ask:降级输出 = 成功
 
     print(f"# arl-lite 安全报告(workspace: {args.workspace})\n")
     print(f"> 由 {result.provider}/{result.model} 生成,{result.duration_ms}ms, "

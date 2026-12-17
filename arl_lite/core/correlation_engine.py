@@ -20,6 +20,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
 
@@ -267,17 +268,12 @@ _RULE_SQL_BUDGET_SECONDS = 5.0
 def _guarded_query(storage, sql: str, params: list, budget: float = _RULE_SQL_BUDGET_SECONDS) -> list:
     """在 storage 的当前连接上执行带预算的查询
 
-    预算作用在 storage 的线程本地 deadline 上(连接的常驻 progress handler
-    读它),用完恢复原值——不能 set_progress_handler(None) 一清了之,
-    那会把连接的兜底预算一起拆掉。
+    预算经 _conn(sql_budget=...) 在进入上下文时设置——旧写法"先设
+    deadline 再进 _conn()"会被 _conn 的无条件刷新覆盖,预算从未生效
+    (实测 WITH RECURSIVE 跑满 120s 才被打断)。
     """
-    prev = getattr(storage._local, "deadline", 0.0)
-    storage._local.deadline = time.monotonic() + budget
-    try:
-        with storage._conn() as conn:
-            return conn.execute(sql, params).fetchall()
-    finally:
-        storage._local.deadline = prev
+    with storage._conn(sql_budget=budget) as conn:
+        return conn.execute(sql, params).fetchall()
 
 
 def _exec_action(action: RuleAction, storage) -> list[dict]:
@@ -305,40 +301,82 @@ def _exec_action(action: RuleAction, storage) -> list[dict]:
         return []
 
 
+@lru_cache(maxsize=512)
+def _placeholder_patterns(where: str) -> tuple[tuple[str, "re.Pattern[str]"], ...]:
+    """解析 where 里实际出现的 `X.key` 占位符,预编译对应模式
+
+    每 target × 全键 re.compile/re.escape 是旧实现的隐形热点(千目标
+    规则 = 数万次重编译);where 文本不变,按文本缓存一次编译终身受用。
+    只保留 where 里出现的键:其余键的模式代入必然空转。
+    """
+    keys: list[str] = []
+    for m in re.finditer(r"\b\w+\.(\w+)\b", where):
+        k = m.group(1)
+        if k not in keys:
+            keys.append(k)
+    return tuple(
+        (k, re.compile(rf"\b\w+\.{re.escape(k)}\b")) for k in keys
+    )
+
+
+def _resolve_where(where: str, target: dict) -> str:
+    """占位符替换:把 SQL 中的 `ports.ip` 替换为 target 的实际值
+
+    用 lambda 返回替换串,避免值里的反斜杠被当成 re 模板转义
+    (re.PatternError 会让整条规则静默 0 命中);re.sub 本身也可能被
+    畸形值炸掉,由调用方纳入 try。
+    """
+    for key, pat in _placeholder_patterns(where):
+        if key not in target:
+            continue
+        val_str = str(target[key]).replace("'", "''")
+        where = pat.sub(lambda m, v=val_str: f"'{v}'", where)
+    return where
+
+
+@lru_cache(maxsize=1024)
+def _check_where_cached(where: str) -> bool:
+    """check_filter_sql 的缓存版:同一 resolved where 逐 target 重复校验
+    (strip_sql_literals 是纯函数,结果只取决于文本)"""
+    from ..db.storage import check_filter_sql
+    try:
+        check_filter_sql(where)
+        return True
+    except ValueError:
+        return False
+
+
+def _prepare_match_sql(action: RuleAction, target: dict, storage) -> tuple[str, list] | None:
+    """构造 cross_ref/exclusion 的探测 SQL(SELECT 1 ... LIMIT 1)
+
+    返回 None = 结构性拒绝,与旧 _cross_ref_match 的拒绝路径逐条对应:
+    表不在白名单 / 占位符替换失败 / where 校验不过。
+    """
+    if action.table not in ALLOWED_TABLES:
+        return None
+    sql = f"SELECT 1 FROM {action.table} WHERE workspace_id = ?"
+    params: list = [storage.workspace_id]
+    if action.where and action.where.strip():
+        try:
+            where = _resolve_where(action.where, target)
+        except Exception as e:
+            log.warning(f"cross_ref placeholder substitution failed: {e}")
+            return None
+        if not _check_where_cached(where):
+            return None
+        sql += f" AND ({where})"
+    return sql + " LIMIT 1", params
+
+
 def _cross_ref_match(action: RuleAction, target: dict, storage) -> bool:
     """交叉引用:对于 target,执行 action 查 SQL,如果有任何命中返回 True
 
     SQL 中的 ports.ip / sites.ip 等会自动替换成 target 的实际值
     """
-    if action.table not in ALLOWED_TABLES:
+    prepared = _prepare_match_sql(action, target, storage)
+    if prepared is None:
         return False
-    ws = storage.workspace_id
-    sql = f"SELECT 1 FROM {action.table} WHERE workspace_id = ?"
-    params: list = [ws]
-    if action.where and action.where.strip():
-        # 占位符替换:把 SQL 中的 `ports.ip` 替换为实际 IP。
-        # 用 lambda 返回替换串,避免值里的反斜杠被当成 re 模板转义
-        # (re.PatternError 会让整条规则静默 0 命中);re.sub 本身也可能被
-        # 畸形值炸掉,一并纳入 try。
-        where = action.where
-        try:
-            for key, val in target.items():
-                val_str = str(val).replace("'", "''")
-                where = re.sub(
-                    rf"\b\w+\.{re.escape(key)}\b",
-                    lambda m, v=val_str: f"'{v}'",
-                    where,
-                )
-        except Exception as e:
-            log.warning(f"cross_ref placeholder substitution failed: {e}")
-            return False
-        try:
-            from ..db.storage import check_filter_sql
-            check_filter_sql(where)
-        except ValueError:
-            return False
-        sql += f" AND ({where})"
-    sql += " LIMIT 1"
+    sql, params = prepared
     try:
         rows = _guarded_query(storage, sql, params)
         return len(rows) > 0
@@ -404,18 +442,41 @@ def run_rule(rule: Rule, storage) -> list[CorrelationHit]:
         ))
         return hits
 
-    # 2. 对每个 target,检查 cross_ref 和 exclusion
+    # 2. 对每个 target,检查 cross_ref 和 exclusion。
+    # N+1 消除:同一条 action 对不同 target 生成相同 SQL 时(无占位符,
+    # 或占位符解析出同一个值——同 IP 的几十个端口是典型),查询结果必然
+    # 一致,按 SQL 文本记忆化。无占位符规则从 O(targets) 次真查询降到
+    # 1 次;SQL 执行失败(如 5s 预算打断)也按 False 记忆化——同一 SQL
+    # 在同一数据快照上重复执行只会再次失败,逐 target 重试只是烧预算。
+    match_cache: dict[str, bool] = {}
+
+    def _match_cached(action: RuleAction, target: dict) -> bool:
+        prepared = _prepare_match_sql(action, target, storage)
+        if prepared is None:
+            return False
+        sql, params = prepared
+        cached = match_cache.get(sql)
+        if cached is None:
+            try:
+                rows = _guarded_query(storage, sql, params)
+                cached = len(rows) > 0
+            except Exception as e:
+                log.debug(f"cross_ref failed: {e}")
+                cached = False
+            match_cache[sql] = cached
+        return cached
+
     for target in collect_targets:
         # cross_ref 必须全部命中
         all_cross_ok = all(
-            _cross_ref_match(act, target, storage)
+            _match_cached(act, target)
             for act in rule.cross_ref
         )
         if rule.cross_ref and not all_cross_ok:
             continue
         # exclusion 不能有命中
         any_excl = any(
-            _exclusion_match(act, target, storage)
+            _match_cached(act, target)
             for act in rule.exclusion
         )
         if any_excl:
@@ -481,26 +542,29 @@ def save_correlations(storage, hits: list[CorrelationHit]) -> int:
     if not hits:
         return 0
     count = 0
-    for hit in hits:
-        # target 字段取主键(ip / host / domain),聚合规则固定为 workspace
-        if "aggregate" in hit.target:
-            target, target_type = f"workspace@{hit.target.get('aggregate')}", "aggregate"
-        else:
-            target = (hit.target.get("ip")
-                      or hit.target.get("host")
-                      or hit.target.get("domain")
-                      or hit.target.get("target")
-                      or hit.target.get("url")
-                      or hit.target.get("id")
-                      or "unknown")
-            target_type = "ip" if "ip" in hit.target else (
-                "host" if "host" in hit.target else (
-                "domain" if "domain" in hit.target else (
-                "site" if "url" in hit.target else "other"
-            )))
-        evidence = hit.evidence_preview or json.dumps(hit.target, ensure_ascii=False, default=str)
-        try:
-            with storage._conn() as conn:
+    now = datetime.utcnow().isoformat()
+    # 旧版每条 hit 开一次连接+提交一次事务(N hit = N 次 fsync);收成
+    # 单连接单事务,一个 upsert 语句复用,失败仍按条降级为 warning
+    with storage._conn() as conn:
+        for hit in hits:
+            # target 字段取主键(ip / host / domain),聚合规则固定为 workspace
+            if "aggregate" in hit.target:
+                target, target_type = f"workspace@{hit.target.get('aggregate')}", "aggregate"
+            else:
+                target = (hit.target.get("ip")
+                          or hit.target.get("host")
+                          or hit.target.get("domain")
+                          or hit.target.get("target")
+                          or hit.target.get("url")
+                          or hit.target.get("id")
+                          or "unknown")
+                target_type = "ip" if "ip" in hit.target else (
+                    "host" if "host" in hit.target else (
+                    "domain" if "domain" in hit.target else (
+                    "site" if "url" in hit.target else "other"
+                )))
+            evidence = hit.evidence_preview or json.dumps(hit.target, ensure_ascii=False, default=str)
+            try:
                 cur = conn.execute(
                     """INSERT INTO correlations
                        (workspace_id, rule_name, rule_description, risk,
@@ -519,10 +583,10 @@ def save_correlations(storage, hits: list[CorrelationHit]) -> int:
                     (storage.workspace_id, hit.rule_name, hit.description, hit.risk,
                      str(target), target_type, hit.headline, hit.advice,
                      json.dumps(hit.tags, ensure_ascii=False),
-                     hit.matched_count, evidence, datetime.utcnow().isoformat())
+                     hit.matched_count, evidence, now)
                 )
                 # 新行和被刷新的行 rowcount 都是 1,只有内容完全没变的行才是 0
                 count += cur.rowcount
-        except Exception as e:
-            log.warning(f"save correlation failed ({hit.rule_name}@{target}): {e}")
+            except Exception as e:
+                log.warning(f"save correlation failed ({hit.rule_name}@{target}): {e}")
     return count

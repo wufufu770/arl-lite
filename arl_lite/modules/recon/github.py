@@ -11,6 +11,7 @@ GitHub 监控 — 探测代码泄漏 / 凭证 / 敏感文件。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -42,14 +43,27 @@ class GithubModule(BaseModule):
 
         all_results = []
         errors: list[str] = []
-        for q_template in queries:
+
+        # 旧版串行:8 条 query × 15s timeout 最长冻结事件循环 120s。
+        # 改为并发(每条 query 在线程里跑 HTTP,事件循环只做调度),
+        # 墙钟时间从 8×timeout 压到约 1×timeout,且不阻塞其他模块。
+        async def _search_one(q_template: str):
             try:
                 query = q_template.format(target=target_domain, domain=target_domain)
-                results = search_github(query, token=token, per_page=per_query, timeout=15)
+                results = await asyncio.to_thread(
+                    search_github, query, token=token,
+                    per_page=per_query, timeout=15,
+                )
+                return q_template, results, None
             except Exception as e:
                 # 每条 query 独立容错,但失败要留痕(不再静默)
                 log.warning(f"github search failed for {q_template!r}: {e}")
-                errors.append(f"{q_template!r}: {e}")
+                return q_template, [], f"{q_template!r}: {e}"
+
+        for q_template, results, err in await asyncio.gather(
+                *(_search_one(q) for q in queries)):
+            if err:
+                errors.append(err)
                 continue
             for r in results:
                 self.storage.add_finding(

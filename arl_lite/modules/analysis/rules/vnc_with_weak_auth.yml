@@ -1,19 +1,19 @@
 name: vnc_with_weak_auth
-description: VNC 暴露在公网且无强认证
+description: VNC 暴露公网且同主机有活跃 Web 服务(多为调试环境,弱口令风险高)
 risk: 8
 tags: [vnc, exposure, brute_force, auth]
 collect:
-  - table: findings
-    where: "title = 'VNC'"
-cross_ref:
   - table: ports
     where: "port = 5900 AND state = 'open'"
-    description: "VNC 端口开放"
+cross_ref:
+  - table: sites
+    where: "host = ports.ip AND status_code = 200"
+    description: "同主机有活跃 Web 服务(无人维护的调试机特征)"
 exclusion:
   - table: findings
-    where: "target = ports.ip AND title = 'Cloudflare'"
-    description: "有 CDN 保护"
-headline: "⚠️ VNC 公网暴露: {target}"
+    where: "target = ports.ip AND title IN ('Cloudflare', 'CDN', 'WAF')"
+    description: "有 CDN/WAF 防护(降级)"
+headline: "⚠️ VNC 公网暴露且主机可从 Web 直达: {ip}:5900"
 advice: |
   1. 不要把 VNC 暴露公网
   2. 走 SSH 隧道或 VPN

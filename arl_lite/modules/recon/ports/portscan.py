@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import ipaddress
@@ -81,8 +82,15 @@ class PortscanModule(BaseModule):
         )
         prefer = kwargs.get("prefer", "auto")
         timeout_per_port = float(kwargs.get("timeout_per_port", 2.0))
+        # 资源档位:edge/vps 档收并发(connect 扫描的 socket 压力随并发线性)
+        profile = kwargs.get("profile")
+        concurrency = None
+        if profile is not None:
+            concurrency = max(1, int(profile.port_concurrency))
 
-        hosts = resolve_host(target)
+        # resolve_host 域名分支走 getaddrinfo(阻塞数秒)、check_nmap 走
+        # subprocess(--version,最长 5s):都入线程,事件循环不冻结
+        hosts = await asyncio.to_thread(resolve_host, target)
         if not hosts:
             return ModuleResult(
                 success=False, target=target, found=0,
@@ -96,11 +104,13 @@ class PortscanModule(BaseModule):
 
         all_results: list[dict] = []
         all_errors: list[str] = []
-        use_nmap = (prefer == "nmap") or (prefer == "auto" and check_nmap())
+        use_nmap = (prefer == "nmap") or (
+            prefer == "auto" and await asyncio.to_thread(check_nmap))
 
         for host in hosts:
             results, err, etype = await scan(
                 host, ports=ports, prefer=prefer, timeout_per_port=timeout_per_port,
+                concurrency=concurrency,
             )
             if err:
                 all_errors.append(f"{host}: {err}")
