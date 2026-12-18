@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import asyncio
 import os
 import time
 
@@ -48,6 +49,9 @@ class GithubModule(BaseModule):
         # 改为并发(每条 query 在线程里跑 HTTP,事件循环只做调度),
         # 墙钟时间从 8×timeout 压到约 1×timeout,且不阻塞其他模块。
         async def _search_one(q_template: str):
+            # PR#10:停止即取消(高层任务标记 STOPPED,本源记 cancelled)
+            if self.should_stop():
+                raise asyncio.CancelledError()
             try:
                 query = q_template.format(target=target_domain, domain=target_domain)
                 results = await asyncio.to_thread(

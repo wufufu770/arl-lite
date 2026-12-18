@@ -13,7 +13,7 @@ import asyncio
 import threading
 from datetime import datetime
 
-from .base_module import BaseModule, ModuleResult
+from .base_module import BaseModule, ModuleResult, SourceResult
 from .profiles import ResourceProfile, get_profile
 from .resource_guard import ResourceGuard
 from ..db.storage import Storage
@@ -42,6 +42,8 @@ class TaskRunner:
         self.current_task_id: int = 0
         self._modules: list[BaseModule] = []
         self._stop_requested = threading.Event()
+        self._module_tasks: list[asyncio.Task] = []
+        self._event_loop = None
 
     def mark_stopped(self) -> None:
         """SIGTERM 触发:只置事件,不做 DB 写
@@ -55,8 +57,13 @@ class TaskRunner:
 
     def request_stop_all(self) -> None:
         """SIGTERM 触发:通知所有 module 停止"""
+        self._stop_requested.set()
         for m in self._modules:
             m.request_stop()
+        loop = self._event_loop
+        if loop and loop.is_running():
+            for task in self._module_tasks:
+                loop.call_soon_threadsafe(task.cancel)
         log.debug(f"stop requested for {len(self._modules)} modules")
 
     def cleanup(self) -> None:
@@ -65,6 +72,26 @@ class TaskRunner:
         log.debug("cleanup done")
 
     async def run(
+        self, target: str, modules: list[str] | None = None,
+        preset: str | None = None, config: dict | None = None,
+    ) -> ModuleResult:
+        """Finalize tasks even when setup, persistence or cancellation aborts."""
+        try:
+            return await self._run(target, modules, preset, config)
+        except BaseException as exc:
+            if self.current_task_id:
+                status = "STOPPED" if self._stop_requested.is_set() or isinstance(exc, asyncio.CancelledError) else "FAILED"
+                self.storage.update_task_status(self.current_task_id, status,
+                    finished_at=datetime.utcnow().isoformat(), error_message=type(exc).__name__)
+            raise
+        finally:
+            self.current_task_id = 0
+            self._modules = []
+            self._module_tasks = []
+            self._event_loop = None
+            self._stop_requested.clear()
+
+    async def _run(
         self,
         target: str,
         modules: list[str] | None = None,
@@ -114,6 +141,7 @@ class TaskRunner:
                 log.error(err)
                 all_errors.append(err)
                 sources_failed += 1
+                self.storage.record_source_status(task_id, mod_name, False, error_type="module_missing", error_message=err)
                 continue
             mod_cls = available[mod_name]
             # 关键:注入 storage 实例,避免 Module 内部 new
@@ -156,30 +184,45 @@ class TaskRunner:
                     await mod.setup()
                     # profile 注入:各模块按需取(并发/预算/子进程开关)
                     result = await mod.run(target, profile=self.profile)
-                    await mod.teardown()
                     if self.guard is not None:
                         trimmed, rss = self.guard.maybe_trim()
                         if trimmed:
                             log.info(f"[resource-guard] soft watermark crossed "
                                      f"({rss:.1f}MB), trimmed caches")
+                    # ARL-01:模块成功/失败都必须有可归因的 SourceResult,
+                    # 否则"按 sources 统计"会漏掉整个失败源
+                    if not result.sources:
+                        result.sources = [SourceResult(
+                            ok=result.success, source=mod.name,
+                            error=None if result.success else "; ".join(result.errors) or "module failed without source details",
+                            error_type=None if result.success else "module_failure")]
                     log.info(
                         f"[{mod.name}] done: found={result.found} "
                         f"duration={result.duration_seconds:.1f}s errors={len(result.errors)}"
                     )
                     return result
+                except asyncio.CancelledError:
+                    self.storage.record_source_status(task_id, mod.name, False,
+                        error_type="cancelled", error_message="execution stopped")
+                    raise
                 except Exception as e:
                     log.exception(f"[{mod.name}] crashed: {e}")
                     return ModuleResult(
                         success=False, target=target, found=0,
                         duration_seconds=0, errors=[f"{mod.name} crashed: {e}"],
+                        sources=[SourceResult(ok=False, source=mod.name,
+                                              error=f"{type(e).__name__}: {e}", error_type="module_crash")],
                     )
+                finally:
+                    await mod.teardown()
 
             # asyncio.gather 让所有 module 并发跑
             # return_exceptions=True 防止一个 module 异常杀掉其他
-            gathered = await asyncio.gather(
-                *(_run_one(mod) for mod in selected),
-                return_exceptions=True,
-            )
+            self._event_loop = asyncio.get_running_loop()
+            self._module_tasks = [asyncio.create_task(_run_one(mod)) for mod in selected]
+            if self._stop_requested.is_set():
+                self.request_stop_all()
+            gathered = await asyncio.gather(*self._module_tasks, return_exceptions=True)
             for r in gathered:
                 if isinstance(r, BaseException):
                     all_errors.append(f"gather: {type(r).__name__}: {r}")

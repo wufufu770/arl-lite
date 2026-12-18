@@ -149,9 +149,6 @@ class Storage:
         self._tuning_cache_kb = int(tuning.get("cache_kb", 2000))
         self._tuning_mmap_mb = int(tuning.get("mmap_mb", 64))
         self._local = threading.local()  # 每线程一条复用连接
-        # SQLite ≥3.35 支持 RETURNING:_upsert_asset 用单语句区分 insert/update,
-        # 省掉一次预 SELECT(老版本回落预 SELECT 路径,行为不变)
-        self._RETURNING_OK = sqlite3.sqlite_version_info >= (3, 35, 0)
         self._init_schema()
         self._init_default_workspace()
 
@@ -170,10 +167,15 @@ class Storage:
         # 撞 "trigger already exists")。锁内开销是一次 sqlite_master 探测。
         with self._SCHEMA_LOCK:
             with self._conn() as conn:
-                present = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspaces'"
-                ).fetchone()
-                if present:
+                tables = {r["name"] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('workspaces', 'correlation_history')"
+                ).fetchall()}
+                if "workspaces" in tables:
+                    if "correlation_history" not in tables:
+                        # ARL-05 之前的老库:缺新表则补一次全量回放
+                        # (schema.sql 全 IF NOT EXISTS,幂等;之后走快速路径)
+                        conn.executescript(schema_sql)
                     # 库已存在:只做"全量 UPDATE 触发器 → UPDATE OF 收窄版"
                     # 的一次性迁移(判定依据是触发器定义文本,天然幂等)
                     self._migrate_fts_update_triggers(conn)
@@ -243,8 +245,7 @@ class Storage:
             "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='correlations'"
         ).fetchall()
         idx_names = {r["name"] for r in idx}
-        if any("correlations_uniq" in n for n in idx_names):
-            return  # 已经有 unique index
+        has_unique_index = any("correlations_uniq" in n for n in idx_names)
 
         # 1. 补缺列(从 v0.2 → v0.3)
         cur_cols = {row["name"] for row in conn.execute("PRAGMA table_info(correlations)").fetchall()}
@@ -256,14 +257,39 @@ class Storage:
             "advice": "ALTER TABLE correlations ADD COLUMN advice TEXT",
             "tags": "ALTER TABLE correlations ADD COLUMN tags TEXT",
             "rule_description": "ALTER TABLE correlations ADD COLUMN rule_description TEXT",
+            "matched_assets": "ALTER TABLE correlations ADD COLUMN matched_assets TEXT",
+            "matched_count": "ALTER TABLE correlations ADD COLUMN matched_count INTEGER DEFAULT 0",
+            "evidence": "ALTER TABLE correlations ADD COLUMN evidence TEXT",
         }
         for col, sql in needed.items():
             if col not in cur_cols:
-                try:
-                    conn.execute(sql)
-                    log.info(f"migrated: correlations ADD COLUMN {col}")
-                except Exception as e:
-                    log.warning(f"failed to add column {col}: {e}")
+                conn.execute(sql)
+                log.info(f"migrated: correlations ADD COLUMN {col}")
+
+        # Run even when the old UNIQUE index already exists. Keep surviving
+        # legacy evidence active until a complete reevaluation can resolve it.
+        lifecycle_columns = {
+            "status": "ALTER TABLE correlations ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'resolved'))",
+            "evaluated_run": "ALTER TABLE correlations ADD COLUMN evaluated_run TEXT",
+            "resolved_run": "ALTER TABLE correlations ADD COLUMN resolved_run TEXT",
+            "resolved_at": "ALTER TABLE correlations ADD COLUMN resolved_at TIMESTAMP",
+        }
+        needs_archive = "status" not in cur_cols
+        for column, sql in lifecycle_columns.items():
+            if column not in cur_cols:
+                conn.execute(sql)
+        if needs_archive:
+            for row in conn.execute("SELECT * FROM correlations").fetchall():
+                conn.execute(
+                    """INSERT OR IGNORE INTO correlation_history
+                       (workspace_id, rule_name, target, evaluated_run, status, snapshot, recorded_at)
+                       VALUES (?, ?, ?, ?, 'active', ?, ?)""",
+                    (row["workspace_id"], row["rule_name"], row["target"],
+                     f"legacy-{row['id']}", json.dumps(dict(row), ensure_ascii=False),
+                     datetime.utcnow().isoformat()),
+                )
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_correlations_ws_status
+                        ON correlations(workspace_id, status, rule_name)""")
 
         # 1b. sites 表补 server 列(关联分析 istio_no_auth 规则需要)
         site_cols = {row["name"] for row in conn.execute("PRAGMA table_info(sites)").fetchall()}
@@ -274,7 +300,10 @@ class Storage:
             except Exception as e:
                 log.warning(f"failed to add sites.server: {e}")
 
-        # 2. 删重复(保留 id 最大的)— 现在 target 列存在了
+        if has_unique_index:
+            return
+
+        # 2. Legacy duplicates are archived above before keeping the latest row.
         try:
             conn.execute("""
                 DELETE FROM correlations
@@ -572,7 +601,7 @@ class Storage:
     # =========================
 
     # 各表允许被重扫刷新的业务字段。
-    # TEXT 类:新值为空则保留旧值(COALESCE(NULLIF(...)));
+    # TEXT: None is unknown (preserve); "" is an observed empty value (clear).
     # PLAIN 类:直接取新值(端口状态/服务这类"变了就是要变")。
     _MUTABLE_TEXT: dict[str, tuple[str, ...]] = {
         "domains": ("resolved_ip",),
@@ -626,40 +655,80 @@ class Storage:
             if k in plain_cols:
                 sets.append(f"{k} = excluded.{k}")
             elif k in text_cols:
-                sets.append(f"{k} = COALESCE(NULLIF(excluded.{k}, ''), {k})")
+                sets.append(f"{k} = COALESCE(excluded.{k}, {k})")
         update_clause = ", ".join(sets)
 
-        if self._RETURNING_OK:
-            # 单语句完成 + 区分新旧:RETURNING 在写入后的行上求值——
-            # 新插入 first_seen=now 为真;冲突刷新保留旧 first_seen(≠now)为假。
-            # 省掉旧路径的预 SELECT(每资产少一次查询/一次 round-trip)
-            with self._conn() as conn:
-                row = conn.execute(
-                    f"""INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})
-                        ON CONFLICT(workspace_id, hash) DO UPDATE SET {update_clause}
-                        RETURNING first_seen = ? AS is_new""",
-                    values + [now],
-                ).fetchone()
-                is_new = bool(row["is_new"])
-                log.debug(f"upsert: {table} hash={asset_hash} "
-                          f"{'(new insert)' if is_new else 'first_seen kept, refreshed'}")
-                return is_new
-
-        # 老 SQLite(<3.35,无 RETURNING)回退:预 SELECT 再 INSERT..ON CONFLICT
+        # ARL-04:预 SELECT 拿 before 行做逐字段 diff + 观测日志
+        # (RETURNING 单语句快路径拿不到写前值,与 diff/观测不兼容,已移除)
         with self._conn() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                f"SELECT 1 FROM {table} WHERE hash = ?", (asset_hash,)
+                f"SELECT * FROM {table} WHERE workspace_id = ? AND hash = ?", (workspace_id, asset_hash)
             ).fetchone()
             conn.execute(
                 f"""INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})
                     ON CONFLICT(workspace_id, hash) DO UPDATE SET {update_clause}""",
                 values
             )
+            after = dict(conn.execute(f"SELECT * FROM {table} WHERE workspace_id = ? AND hash = ?",
+                                      (workspace_id, asset_hash)).fetchone())
+            asset_type = {"domains": "domain", "hosts": "host", "ports": "port",
+                          "sites": "site", "findings": "finding"}[table]
+            observation_status = "ABSENT" if table == "ports" and fields.get("state") == "closed" else "PRESENT"
+            self._observe(conn, task_id, asset_type, asset_hash, module, observation_status,
+                          {**after, **fields, "task_id": task_id, "module": module}, now)
+            before = dict(existing) if existing else None
+            diff = {k: {"before": before.get(k), "after": after.get(k)}
+                    for k in (*text_cols, *plain_cols)
+                    if before is not None and before.get(k) != after.get(k)}
+            if (before is None and observation_status == "PRESENT") or diff:
+                conn.execute("""INSERT INTO asset_changes
+                    (workspace_id, asset_hash, asset_type, change_type, before_value,
+                     after_value, diff, detected_at, detected_by_task_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (workspace_id, asset_hash, asset_type,
+                     "DISAPPEARED" if before and table == "ports" and before.get("state") == "open" and after.get("state") == "closed"
+                     else "REAPPEARED" if before and table == "ports" and before.get("state") == "closed" and after.get("state") == "open"
+                     else "NEW_ASSET" if before is None else "FIELDS_CHANGED",
+                     json.dumps(before, default=str) if before is not None else None,
+                     json.dumps(after, default=str), json.dumps(diff, default=str), now, task_id))
             if existing:
                 log.debug(f"upsert: {table} hash={asset_hash} first_seen kept, refreshed")
                 return False
             log.debug(f"upsert: {table} hash={asset_hash} (new insert)")
             return True
+
+    def _observe(self, conn, task_id, asset_type, asset_hash, source, status, payload, now):
+        conn.execute("""INSERT INTO asset_observations
+            (workspace_id, task_id, asset_type, asset_hash, source, status, payload, observed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workspace_id, task_id, asset_type, asset_hash, source)
+            DO UPDATE SET status=excluded.status, payload=excluded.payload, observed_at=excluded.observed_at""",
+            (self.workspace_id, task_id, asset_type, asset_hash, source, status,
+             json.dumps(payload, default=str), now))
+
+    def get_run_observations(self, task_id: int) -> list[dict]:
+        with self._conn() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM asset_observations WHERE workspace_id=? AND task_id=? ORDER BY id",
+                (self.workspace_id, task_id))]
+
+    def record_port_unknown(self, task_id: int, host: str, port: int, source: str, reason: str) -> None:
+        """A failed/filtered probe is an observation, never a closed-port fact."""
+        now = datetime.utcnow().isoformat()
+        with self._conn() as conn:
+            if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND workspace_id=?",
+                                (task_id, self.workspace_id)).fetchone():
+                raise ValueError("observation task must belong to workspace")
+            self._observe(conn, task_id, "port", compute_hash(str(self.workspace_id), f"{host}:{port}"),
+                          source, "UNKNOWN", {"host": host, "port": port, "reason": reason}, now)
+
+    def get_run_changes(self, task_id: int) -> list[dict]:
+        with self._conn() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM asset_changes WHERE workspace_id=? AND detected_by_task_id=? ORDER BY id",
+                (self.workspace_id, task_id))]
 
     # ---------- 批量入库(Phase 7 性能优化)----------
 
@@ -1121,6 +1190,23 @@ class Storage:
                 (task_id, workspace_id, source_name, source_type, int(ok), int(enabled),
                  found_count, duration_seconds, error_type, error_message, now, now)
             )
+            if not ok:
+                # Only the same target/source's previous observations belong
+                # to this failed run. Partial PRESENT rows remain present.
+                observation_source = "builtin" if source_name == "nuclei-fallback" else source_name
+                rows = conn.execute("""SELECT DISTINCT o.asset_type, o.asset_hash
+                    FROM asset_observations o JOIN tasks previous ON previous.id=o.task_id
+                    JOIN tasks current ON current.id=? AND current.workspace_id=o.workspace_id
+                    WHERE o.workspace_id=? AND previous.target=current.target AND o.source=?
+                    AND NOT EXISTS (SELECT 1 FROM asset_observations current_o
+                        WHERE current_o.workspace_id=o.workspace_id AND current_o.task_id=?
+                        AND current_o.asset_hash=o.asset_hash AND current_o.asset_type=o.asset_type
+                        AND current_o.source=o.source)""",
+                    (task_id, workspace_id, observation_source, task_id)).fetchall()
+                for row in rows:
+                    self._observe(conn, task_id, row["asset_type"], row["asset_hash"],
+                                  observation_source, "UNKNOWN",
+                                  {"error": error_message, "error_type": error_type}, now)
 
     # =========================
     # 查询
@@ -1141,8 +1227,8 @@ class Storage:
             limit: 最大行数
         """
         ALLOWED = {"domains", "hosts", "ports", "sites", "findings",
-                   "tasks", "source_status", "correlations", "asset_changes",
-                   "workspaces", "monitors", "schedules"}
+                   "tasks", "source_status", "correlations", "correlation_history", "asset_changes",
+                   "workspaces", "monitors", "schedules", "asset_observations"}
         if table not in ALLOWED:
             raise ValueError(f"table '{table}' not in whitelist: {sorted(ALLOWED)}")
 

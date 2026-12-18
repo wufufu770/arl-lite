@@ -20,12 +20,32 @@ import logging
 import shlex
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ScanResult:
+    """Completed-empty is distinct from a failed or incomplete measurement."""
+    data: list[dict] = field(default_factory=list)
+    error: str | None = None
+    error_type: str | None = None
+    attempted: int = 0
+    completed: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
 
 log = logging.getLogger("arl_lite.integrations.nuclei")
 
 # nuclei 单次最长跑 300s:放独立 2 线程小池,不占默认执行器
 # (默认池只有 min(32, cpu+4) 个线程,被 300s 子进程占住会饿死其他模块)
 _POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nuclei")
+
+# 限速默认(外部审查实测补充):-rl 请求/秒、-c 模板并发,-no-interactsh
+# 关闭 OOB 外呼(不依赖外部 interactsh 服务,也避免未验证 OOB 噪声)
+NUCLEI_RATE_LIMIT = 20
+NUCLEI_CONCURRENCY = 10
 
 
 def run_nuclei(
@@ -34,7 +54,8 @@ def run_nuclei(
     severity: str = "info,low,medium,high,critical",
     tags: str = "",
     templates: str = "",
-) -> list[dict]:
+    should_stop=lambda: False,
+) -> ScanResult:
     """调用 nuclei binary
 
     Args:
@@ -45,15 +66,20 @@ def run_nuclei(
         templates: 自定义模板目录
 
     Returns:
-        findings list(每条 dict)
+        ScanResult(data, error, error_type); empty data alone is not failure.
     """
+    # 旗标按 nuclei v3.11.1 实测(外部代码审查确认):
+    # - v3 已无 -json(v2 旗标),JSONL 用短旗标 -j(= -jsonl)
+    # - v3 已无 -no-update-check(v2 旗标),直接移除
     cmd = [
         "nuclei",
         "-u", target,
         "-severity", severity,
-        "-json",
+        "-j",
         "-silent",
-        "-no-update-check",
+        "-rl", str(NUCLEI_RATE_LIMIT),
+        "-c", str(NUCLEI_CONCURRENCY),
+        "-no-interactsh",
     ]
     if tags:
         cmd += ["-tags", tags]
@@ -62,30 +88,41 @@ def run_nuclei(
 
     log.debug(f"running nuclei: {' '.join(shlex.quote(c) for c in cmd)}")
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
-        )
+        from ..core.process import run_process_sync
+        proc = run_process_sync(cmd, timeout, should_stop)
     except subprocess.TimeoutExpired as e:
-        log.warning(f"nuclei timeout after {timeout}s")
-        return []
+        return ScanResult(error=f"nuclei timeout after {timeout}s", error_type="timeout", attempted=1)
     except FileNotFoundError:
-        log.warning("nuclei binary not found")
-        return []
-
-    if proc.returncode != 0 and not proc.stdout:
-        log.warning(f"nuclei exit={proc.returncode} stderr={proc.stderr[:200]}")
-        return []
+        return ScanResult(error="nuclei binary not found", error_type="dependency", attempted=1)
+    except OSError as e:
+        return ScanResult(error=str(e), error_type="execution", attempted=1)
 
     results = []
+    bad_lines = 0
     for line in proc.stdout.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            results.append(json.loads(line))
-        except json.JSONDecodeError:
-            log.debug(f"nuclei output not JSON: {line[:80]}")
-    return results
+            item = json.loads(line)
+            if not isinstance(item, dict):
+                raise ValueError("expected object")
+            matched = item.get("matched_at", item.get("matched-at"))
+            if not isinstance(matched, str) or not matched:
+                raise ValueError("missing matched target")
+            info = item.get("info") if isinstance(item.get("info"), dict) else {}
+            results.append({**item, "matched_at": matched,
+                            "name": item.get("name", info.get("name", item.get("template-id", "?"))),
+                            "severity": item.get("severity", info.get("severity", "info")),
+                            "description": item.get("description", info.get("description", "")),
+                            "classification": item.get("classification", info.get("classification", {}))})
+        except (json.JSONDecodeError, ValueError):
+            bad_lines += 1
+    if proc.returncode != 0:
+        return ScanResult(results, f"nuclei exit={proc.returncode}: {proc.stderr[:200]}", "execution", 1, 0)
+    if bad_lines:
+        return ScanResult(results, f"nuclei returned {bad_lines} invalid record(s)", "parse", 1, 0)
+    return ScanResult(results, attempted=1, completed=1)
 
 
 async def run_nuclei_async(
@@ -94,22 +131,26 @@ async def run_nuclei_async(
     severity: str = "info,low,medium,high,critical",
     tags: str = "",
     templates: str = "",
-) -> list[dict]:
+    should_stop=lambda: False,
+) -> "ScanResult":
     """run_nuclei 的异步包装(subprocess.run 同步阻塞最长 300s,不能占事件循环)"""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
         _POOL,
         functools.partial(
             run_nuclei, target, timeout=timeout, severity=severity,
-            tags=tags, templates=templates,
+            tags=tags, templates=templates, should_stop=should_stop,
         ),
     )
 
 
-async def scan_with_templates_async(target: str, templates: list[dict]) -> list[dict]:
+async def scan_with_templates_async(target: str, templates: list[dict],
+                                    should_stop=lambda: False) -> "ScanResult":
     """scan_with_templates 的异步包装(22 模板 × 10s 同步 HTTP,同理)"""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_POOL, scan_with_templates, target, templates)
+    return await loop.run_in_executor(
+        _POOL, functools.partial(scan_with_templates, target, templates,
+                                 should_stop=should_stop))
 
 
 # =========================
@@ -318,7 +359,8 @@ BUILTIN_TEMPLATES = [
 ]
 
 
-def scan_with_templates(target: str, templates: list[dict]) -> list[dict]:
+def scan_with_templates(target: str, templates: list[dict],
+                        should_stop=lambda: False) -> ScanResult:
     """用内建模板跑探测(纯 HTTP)
 
     Args:
@@ -337,7 +379,11 @@ def scan_with_templates(target: str, templates: list[dict]) -> list[dict]:
 
     ctx = ssl.create_default_context()
     matches = []
+    errors = []
+    completed = 0
     for t in templates:
+        if should_stop():
+            raise InterruptedError("template scan stopped")
         url = target + t["path"].lstrip("/")
         try:
             req = urllib.request.Request(url, method="GET",
@@ -353,7 +399,10 @@ def scan_with_templates(target: str, templates: list[dict]) -> list[dict]:
             except Exception:
                 pass
         except Exception as e:
+            errors.append(f"{t['id']}: {type(e).__name__}: {e}")
             continue
+
+        completed += 1
 
         # 状态码匹配
         match_status = t.get("match_status", 200)
@@ -377,4 +426,5 @@ def scan_with_templates(target: str, templates: list[dict]) -> list[dict]:
             "matched_at": url,
             "matcher_name": "status+keywords",
         })
-    return matches
+    return ScanResult(matches, "; ".join(errors[:5]) if errors else None,
+                      "network" if errors else None, len(templates), completed)

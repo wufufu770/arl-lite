@@ -2,7 +2,7 @@
 
 > **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Version](https://img.shields.io/badge/version-0.7.9-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.10-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
@@ -37,7 +37,7 @@ ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察�
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.9)
+## 架构 (v0.7.10)
 
 ```
 arl-lite (Litehouse 轻灯塔)
@@ -47,6 +47,7 @@ arl-lite (Litehouse 轻灯塔)
 │   │   ├── base_module.py            # BaseModule + 3 态 SourceResult/ModuleResult
 │   │   ├── signal_handler.py         # SIGTERM 优雅停止
 │   │   ├── task_runner.py            # TaskRunner(asyncio.gather 并发 + 档位注入)
+│   │   ├── process.py                # 可取消子进程(terminate→kill,不留孤儿扫描器) ★ v0.7.10
 │   │   ├── profiles.py               # 资源档位(default/vps/edge)           ★ v0.7.9
 │   │   ├── resource_guard.py         # 内存看门狗(软水位 trim/硬顶拒启)     ★ v0.7.9
 │   │   ├── fingerprint_engine.py     # AST 安全求值指纹匹配
@@ -170,10 +171,12 @@ arl-lite notify test \
     --min-severity critical
 
 # Watch 持续监控
-arl-lite watch add example.com --interval 3600 --modules dns,whois
+# notify test 只测试、不保存；先明确保存 watch 使用的配置
+arl-lite notify set -w family-assets --provider ntfy --url https://ntfy.sh/your-secret-topic --min-severity critical
+arl-lite watch add example.com -w family-assets --interval 3600 --modules dns,whois
 arl-lite watch add foo.com --interval 7200
 arl-lite watch list
-arl-lite watch start
+arl-lite watch start -w family-assets
 # 前台运行,Ctrl+C 停止;变更写入 asset_changes,`arl-lite monitor changes` 可查
 ```
 
@@ -392,6 +395,30 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.10:上游 6 个 issue 全部修复(ARL-01..06)
+
+外部代码审查报告的 5 个实测代码缺陷 + 6 个上游未修 issue(PR#8-#13)在本版全部落地:
+
+- **ARL-01 源失败语义**:SourceResult 三态 {ok, data, error};真 0 命中=成功,
+  超时/进程错/解析错浮出,不再把故障伪装成"空结果成功"
+- **ARL-02 取消落地**:Ctrl+C/stop 真正生效——子进程 terminate→kill 不留孤儿
+  扫描器,任务标 STOPPED、CLI 返回 130,源记录 cancelled,teardown 必然执行
+- **ARL-03 watch 配置持久化**:watch 列表按 workspace 隔离(workspace_dir/watch.json,
+  历史全局文件迁移到 default);`notify set -w` 按 workspace 保存通知配置(不发送),
+  watch start 优先取本 workspace 配置、回落全局 `notify config set`
+- **ARL-04 逐轮观测日志**:asset_observations 逐轮记录 PRESENT/ABSENT/UNKNOWN;
+  失败源 → 同目标同源旧观测置 UNKNOWN(测量失败≠资产消失);端口扫描
+  refused=closed 证据、超时=UNKNOWN;watch 变更按轮次归因(task_id)
+- **ARL-05 关联身份与生命周期**:关联目标身份按规则声明(auto/port/site/host/
+  domain/workspace),端口 `tcp://[addr]:port` 区分协议;correlations 状态机
+  active/resolved + correlation_history 逐轮快照;规则失败/截断不清空既有风险;
+  workspace 隔离校验;30+ 内置规则带身份声明
+- **ARL-06 关联 SQL 预算**:规则 SQL 硬预算(超时打断,LIMIT 截断检测),
+  失败规则保留旧风险(ARL-05 语义);v0.7.9 已修的 _conn(sql_budget) 补 budget 校验
+- **实测缺陷重做**:nuclei v3 旗标修正(-j 替代已失效的 -json,移除 -no-update-check,
+  matched-at/matched_at 双解析);限速 -rl 20 -c 10 -no-interactsh;
+  dirscan 并发硬上限 10
+
 ## 已知限制
 
 - **YAML 解析器**是手写的(支持 scalar/list/literal-block),复杂 YAML 可能解析失败
@@ -413,10 +440,15 @@ test_phase7.py          bulk/notify/watcher           ★
 test_fixes.py           外部审查确认项回归             ★ v0.7.8
 test_capabilities.py    能力包 109 检查(爬虫/TLS/接管/暴露) ★ v0.7.9
 test_resources.py       档位/看门狗/pragma/robots/品牌  ★ v0.7.9
+test_arl_01.py          源失败三态语义                 ★ v0.7.10
+test_arl_02.py          取消/并发契约                  ★ v0.7.10
+test_arl_03.py          watch 配置持久化               ★ v0.7.10
+test_arl_04.py          逐轮观测日志/watch 归因        ★ v0.7.10
+test_arl_05.py          关联身份/生命周期/迁移         ★ v0.7.10
 test_edge.py            边界
 test_concurrency.py     并发 + 隔离
 
-12 套件全部通过(fails=0);bug audit history: 12+12+7+8 = 39 真 bug,全部修
+17 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
 ```
 
 ## Roadmap (2026-09 调研结论)

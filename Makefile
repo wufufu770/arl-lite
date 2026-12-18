@@ -1,7 +1,7 @@
 .PHONY: help install test test1 test2 test3 test-edge test-concurrency test-fixes test-capabilities test-resources clean run query stats version tools correlate monitor risk tui all-in-one
 
 help:
-	@echo "arl-lite Makefile v0.7.9"
+	@echo "arl-lite Makefile v0.7.10"
 	@echo ""
 	@echo "  make install        安装 arl-lite 本体"
 	@echo "  make test           跑全部 12 套测试(phase1-7 + fixes + capabilities"

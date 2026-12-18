@@ -202,6 +202,7 @@ async def probe(
     schemes: list[str] | None = None,
     timeout: int = DEFAULT_TIMEOUT,
     concurrency: int = DEFAULT_CONCURRENCY,
+    include_errors: bool = False,
 ) -> AsyncIterator[dict]:
     """HTTP 探活
 
@@ -234,13 +235,17 @@ async def probe(
     # 旧写法 concurrent.futures.as_completed 的 __next__ 阻塞 loop,
     # 后面 wrap_future 拿到的已是完成态,"让出"从未发生(实测冻结 2s+)。
     # 池不放 with 块里:__exit__ = shutdown(wait=True),生成器被 GC 关闭时
-    # 又会阻塞 loop;改为 finally 里 wait=False + cancel_futures。
+    # 又会阻塞 loop;改为 finally 里 wait=False + cancel_futures
+    # (生成器被取消/关闭时同样走这里,PR#10 的取消语义即由这条 finally 落地)。
     pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="httpx")
 
     async def _one(url: str, h: str, p: int) -> dict | None:
         r = await loop.run_in_executor(pool, _do_request, url, timeout)
         if r.get("error") and not r.get("status"):
-            # 网络错(无响应)
+            # 网络错(无响应):include_errors 时透传给调用方,
+            # 传输层观测不完整 ≠ 有效阴性,不静默丢弃(ARL-01)
+            if include_errors:
+                return {"url": url, "error": r["error"], "status": 0}
             return None
         # HTTP 错(4xx/5xx)也算"站点存活",保留
         body = r.get("body", "")

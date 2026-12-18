@@ -110,14 +110,19 @@ class PortscanModule(BaseModule):
         for host in hosts:
             results, err, etype = await scan(
                 host, ports=ports, prefer=prefer, timeout_per_port=timeout_per_port,
-                concurrency=concurrency,
+                concurrency=concurrency, include_closed=True,
             )
             if err:
                 all_errors.append(f"{host}: {err}")
             all_results.extend(results)
 
-        # 入库
+        # 入库(ARL-04:unknown 是观测不是事实,只记观测日志不写 ports 表)
         for r in all_results:
+            if r["state"] == "unknown":
+                self.storage.record_port_unknown(self.task_id, r["host"], r["port"],
+                                                 self.name, r.get("reason", "filtered/unknown"))
+                all_errors.append(f'{r["host"]}:{r["port"]}: {r.get("reason", "filtered/unknown")}')
+                continue
             self.storage.add_port(
                 task_id=self.task_id,
                 host=r["host"],
@@ -134,7 +139,7 @@ class PortscanModule(BaseModule):
         )
 
         return ModuleResult(
-            success=sr.ok, target=target, found=len(all_results),
+            success=sr.ok, target=target, found=sum(r["state"] == "open" for r in all_results),
             duration_seconds=time.time() - start,
             sources=[sr], errors=all_errors,
             metadata={
