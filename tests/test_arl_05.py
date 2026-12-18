@@ -134,7 +134,9 @@ class CorrelationLifecycleTests(unittest.TestCase):
             conn.executemany("""INSERT INTO ports (workspace_id, ip, port, hash)
                                 VALUES (?, '192.0.2.2', ?, ?)""",
                              [(self.storage.workspace_id, n, f"bulk-{n}") for n in range(1, 1002)])
-        result = self.evaluate()
+        # v0.7.11 起默认上限 10000,规则可用 max_rows 覆盖(这里压到 1000 验证截断)
+        result = self.evaluate(Rule("ports", "", 6,
+                                    collect=[RuleAction("ports", "state='open'")], max_rows=1000))
         self.assertIn("1000-row", result.failed_rules["ports"])
         self.assertEqual(risk_summary(self.storage)["total_correlations"], 3)
 

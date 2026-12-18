@@ -156,6 +156,10 @@ def test_mcp():
         s.create_task(s.workspace_id, "x.com")
         s.add_host(task_id=1, host="www.x.com", source="crtsh", confidence=0.8)
         s.add_port(task_id=1, host="1.1.1.1", port=80, state="open", service="http")
+        # 6379 必触发 port_high_risk:v0.7.10 的 run_correlate 崩溃
+        # (h.target_type 已删)只在"存在关联命中"时触发,零命中的旧种子
+        # 抓不到——回归:命中路径必须返回 rule/target/identity 字段
+        s.add_port(task_id=1, host="1.1.1.1", port=6379, state="open", service="redis")
 
         server = MCPServer(workspace="mcp_test")
 
@@ -213,6 +217,16 @@ def test_mcp():
             data = json.loads(text)
             if "hits" in data:
                 ok(f"run_correlate: returned={data['returned']}, new_saved={data['new_correlations_saved']}")
+                # 命中路径字段回归(v0.7.10 曾在 hits 非空时撞已删的
+                # target_type 字段 → AttributeError)
+                if data["hits"]:
+                    h0 = data["hits"][0]
+                    if all(k in h0 for k in ("rule", "target", "identity", "risk", "headline")):
+                        ok(f"run_correlate hit fields OK: rule={h0['rule']} identity={h0['identity']}")
+                    else:
+                        fail(f"run_correlate hit missing fields: {h0}")
+                else:
+                    fail("run_correlate: expected >=1 hit (port 6379 seeded), got []")
             else:
                 fail(f"run_correlate: {data}")
         else:

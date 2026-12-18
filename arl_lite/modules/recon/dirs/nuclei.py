@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import asyncio
 import logging
 import shutil
 import time
@@ -66,13 +65,18 @@ class NucleiModule(BaseModule):
             cve = classification.get("cve-id") if isinstance(classification, dict) else None
             if isinstance(cve, list):
                 cve = ",".join(str(v) for v in cve)
+            # evidence 只留诊断字段:nuclei v3 JSONL 的 template 字段是
+            # 整份模板 YAML(含 base64 payload),全量 dump 再截 500 字符
+            # 出来全是碎片(实测反馈);模板本体用 template-id 引用即可
+            evidence_src = {k: v for k, v in r.items()
+                            if k not in ("template", "template-url")}
             self.storage.add_finding(
                 task_id=self.task_id,
                 target=r.get("matched_at", target),
                 finding_type="nuclei_poc" if binary else "builtin_poc",
                 title=f"[{r.get('severity', 'info')}] {r.get('name', '?')}",
                 description=r.get("description", ""),
-                evidence=json.dumps(r, ensure_ascii=False)[:500],
+                evidence=json.dumps(evidence_src, ensure_ascii=False, default=str)[:2000],
                 severity=(r.get("severity", "info")
                           if isinstance(r.get("severity"), str)
                           and r.get("severity") in ("info", "low", "medium", "high", "critical")

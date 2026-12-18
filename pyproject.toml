@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arl-lite"
-version = "0.7.10"
+version = "0.7.11"
 description = "Litehouse 轻灯塔:灯塔 ARL 降级增强版,2G 内存友好(最低 128MB),CLI/TUI 形态,集成 AI"
 readme = "README.md"
 requires-python = ">=3.10"

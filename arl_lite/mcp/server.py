@@ -308,7 +308,7 @@ class MCPServer:
                     {
                         "rule": h.rule_name,
                         "target": h.target,
-                        "target_type": h.target_type,
+                        "identity": h.identity,
                         "risk": h.risk,
                         "headline": h.headline,
                     }

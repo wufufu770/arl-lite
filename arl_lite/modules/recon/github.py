@@ -60,9 +60,10 @@ class GithubModule(BaseModule):
                 )
                 return q_template, results, None
             except Exception as e:
-                # 每条 query 独立容错,但失败要留痕(不再静默)
-                log.warning(f"github search failed for {q_template!r}: {e}")
-                return q_template, [], f"{q_template!r}: {e}"
+                # 每条 query 独立容错,但失败要留痕(不再静默);
+                # 错误信息用格式化后的 query(模板字面量 "{target}" 没有诊断价值)
+                log.warning(f"github search failed for {query!r}: {e}")
+                return q_template, [], f"{query!r}: {e}"
 
         for q_template, results, err in await asyncio.gather(
                 *(_search_one(q) for q in queries)):

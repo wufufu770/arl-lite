@@ -59,6 +59,12 @@ def compute_asset_risks(storage) -> list[AssetRisk]:
         target = r.get("target", "")
         if not target:
             continue
+        # workspace 级聚合命中(identity=workspace / aggregate 伪目标):
+        # 反映的是整个 workspace 的风险,不是单个资产——保留在
+        # risk_summary 计数里,但不混进逐资产 top 榜(实测反馈:容易被
+        # 误读成一台叫 workspace@workspace 的"资产")
+        if r.get("target_type") == "aggregate" or target.startswith("workspace@"):
+            continue
         entry = by_target[target]
         entry["target_type"] = r.get("target_type", "other")
         risk = r.get("risk", 0) or 0

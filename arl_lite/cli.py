@@ -84,19 +84,20 @@ def _ensure_workspace_exists(name: str) -> int:
     return 1
 
 
-def _print_table(rows: list[dict], cols: list[str] | None = None) -> None:
+def _print_table(rows: list[dict], cols: list[str] | None = None, file=None) -> None:
     """简单表格输出(无 rich 降级)"""
+    out = file or sys.stdout
     if not rows:
-        print("(empty)")
+        print("(empty)", file=out)
         return
     if cols is None:
         cols = list(rows[0].keys())
     widths = {c: max(len(c), max(len(str(r.get(c, ""))) for r in rows)) for c in cols}
     sep = "  "
-    print(sep.join(c.ljust(widths[c]) for c in cols))
-    print(sep.join("-" * widths[c] for c in cols))
+    print(sep.join(c.ljust(widths[c]) for c in cols), file=out)
+    print(sep.join("-" * widths[c] for c in cols), file=out)
     for r in rows:
-        print(sep.join(str(r.get(c, "")).ljust(widths[c]) for c in cols))
+        print(sep.join(str(r.get(c, "")).ljust(widths[c]) for c in cols), file=out)
 
 
 def _print_json(obj: Any, file=None) -> None:
@@ -303,7 +304,9 @@ def cmd_run(args) -> int:
     except Exception as e:  # 摘要失败不影响任务本身,降级为不打
         log.debug(f"summary skipped: {e}")
     print()
-    print(f"[i] 下一步: {Path(sys.argv[0]).name} export html -w {args.workspace}"
+    # 提示统一用安装名 arl-lite(sys.argv[0] 经 python -m 启动时是
+    # __main__.py,对用户没有可复制性)
+    print(f"[i] 下一步: arl-lite export html -w {args.workspace}"
           f" -o {args.workspace}_report.html   # 生成单文件 HTML 报告")
 
     # 退出码:任一源成功即 0(部分降级 ≠ 全盘失败,cron/脚本才好判断);
@@ -388,9 +391,11 @@ def cmd_export(args) -> int:
         elif fmt == "markdown":
             _print_markdown(data, file=file)
         elif fmt == "table":
+            # -o 时表格同样写入文件(旧版 table 只走 stdout,-o 产出 0 字节文件)
+            out = file if file is not None else sys.stdout
             for table, rows in data.items():
-                print(f"\n=== {table} ({len(rows)} rows) ===")
-                _print_table(rows)
+                print(f"\n=== {table} ({len(rows)} rows) ===", file=out)
+                _print_table(rows, file=out)
         else:
             print(f"[!] unknown format: {fmt}", file=sys.stderr)
             return 2
@@ -776,7 +781,12 @@ def cmd_notify_test(args) -> int:
 
 
 def cmd_notify_config_set(args) -> int:
-    """持久化 webhook 配置(watch start 会加载)"""
+    """持久化 webhook 配置(watch start 会加载)
+
+    -w 指定 workspace 时写 workspace_dir/notify.json(与 notify set 同位);
+    不带 -w 写全局配置(所有 workspace 的 fallback)
+    """
+    from dataclasses import asdict
     from .notify import WebhookConfig, save_webhook_config
     try:
         cfg = WebhookConfig(
@@ -789,8 +799,15 @@ def cmd_notify_config_set(args) -> int:
     except ValueError as e:
         print(f"[!] config error: {e}", file=sys.stderr)
         return 2
-    path = save_webhook_config(cfg)
-    print(f"[+] webhook config saved: {path}")
+    workspace = getattr(args, "workspace", None)
+    if workspace:
+        storage = Storage(workspace=workspace)
+        _save_config(storage.workspace_dir / "notify.json", asdict(cfg))
+        where = f"workspace '{workspace}'"
+    else:
+        path = save_webhook_config(cfg)
+        where = str(path)
+    print(f"[+] webhook config saved: {where}")
     print(f"    provider={cfg.provider} min_severity={cfg.min_severity} enabled={cfg.enabled}")
     if cfg.provider != "local":
         print(f"    url: {cfg.url}")
@@ -799,13 +816,19 @@ def cmd_notify_config_set(args) -> int:
 
 
 def cmd_notify_config_show(args) -> int:
-    """查看持久化的 webhook 配置"""
-    from .notify import load_webhook_config
-    cfg = load_webhook_config()
+    """查看持久化的 webhook 配置(-w 看指定 workspace,否则全局)"""
+    workspace = getattr(args, "workspace", None)
+    if workspace:
+        cfg = _load_webhook(Storage(workspace=workspace))
+        scope = f"workspace '{workspace}'"
+    else:
+        from .notify import load_webhook_config
+        cfg = load_webhook_config()
+        scope = "global"
     if cfg is None:
-        print("[i] no persisted webhook config (use 'arl-lite notify config set' to save one)")
+        print(f"[i] no persisted webhook config ({scope}; use 'arl-lite notify config set' to save one)")
         return 0
-    print(f"[i] persisted webhook config:")
+    print(f"[i] persisted webhook config ({scope}):")
     print(f"    provider={cfg.provider} min_severity={cfg.min_severity} enabled={cfg.enabled} timeout={cfg.timeout}s")
     if cfg.provider != "local":
         print(f"    url: {cfg.url}")
@@ -813,7 +836,16 @@ def cmd_notify_config_show(args) -> int:
 
 
 def cmd_notify_config_clear(args) -> int:
-    """清除持久化的 webhook 配置"""
+    """清除持久化的 webhook 配置(-w 清指定 workspace,否则全局)"""
+    workspace = getattr(args, "workspace", None)
+    if workspace:
+        path = Storage(workspace=workspace).workspace_dir / "notify.json"
+        if path.exists():
+            path.unlink()
+            print(f"[+] webhook config cleared (workspace '{workspace}')")
+            return 0
+        print(f"[i] no persisted webhook config (workspace '{workspace}')")
+        return 0
     from .notify import clear_webhook_config
     if clear_webhook_config():
         print("[+] webhook config cleared")
@@ -958,6 +990,11 @@ def cmd_watch_start(args) -> int:
         except Exception:
             pass
         while w.is_running():
+            # watch stop 的落地通道:标记文件(跨进程,前台调度器每秒查一次)
+            if (state_file.parent / "watch.stop").exists():
+                (state_file.parent / "watch.stop").unlink(missing_ok=True)
+                print("[i] watch stop requested via 'watch stop'")
+                break
             stop_event.wait(timeout=1.0)
     except KeyboardInterrupt:
         print("\n[!] Ctrl+C, stopping")
@@ -968,8 +1005,16 @@ def cmd_watch_start(args) -> int:
 
 
 def cmd_watch_stop(args) -> int:
-    """watch stop(同 start 一样立刻返回,因为是同步)"""
-    print("[i] watch 是同步模式,直接 Ctrl+C 退出 start 即可")
+    """watch stop:写停止标记到本 workspace,运行中的 watch start ≤1s 内优雅退出"""
+    _, state_file = _watch_state(args)
+    stop_path = state_file.parent / "watch.stop"
+    try:
+        stop_path.write_text("stop\n", encoding="utf-8")
+    except OSError as e:
+        print(f"[!] cannot write stop marker {stop_path}: {e}", file=sys.stderr)
+        return 1
+    print(f"[+] stop marker written: {stop_path}")
+    print("[i] running 'watch start' (this workspace) will exit within ~1s")
     return 0
 
 
@@ -1307,6 +1352,8 @@ def build_parser() -> argparse.ArgumentParser:
     pnfc = pnf_sub.add_parser("config", help="持久化 webhook 配置(watch start 加载)")
     pnfc_sub = pnfc.add_subparsers(dest="notify_config_cmd", required=True)
     pnfs = pnfc_sub.add_parser("set", help="保存配置")
+    pnfs.add_argument("-w", "--workspace", default=None,
+                      help="写到指定 workspace(省略 = 全局 fallback)")
     pnfs.add_argument("--url", required=True, help="webhook URL(ntfy/Slack/自建)")
     pnfs.add_argument("--provider", default="generic", choices=["generic", "ntfy", "slack", "local"])
     pnfs.add_argument("--min-severity", default="high", choices=["info", "low", "medium", "high", "critical"],
@@ -1315,8 +1362,12 @@ def build_parser() -> argparse.ArgumentParser:
     pnfs.add_argument("--disable", action="store_true", help="保存为禁用状态")
     pnfs.set_defaults(func=cmd_notify_config_set)
     pnfw = pnfc_sub.add_parser("show", help="查看已保存配置")
+    pnfw.add_argument("-w", "--workspace", default=None,
+                      help="查看指定 workspace 配置(省略 = 全局)")
     pnfw.set_defaults(func=cmd_notify_config_show)
     pnfx = pnfc_sub.add_parser("clear", help="清除已保存配置")
+    pnfx.add_argument("-w", "--workspace", default=None,
+                      help="清除指定 workspace 配置(省略 = 全局)")
     pnfx.set_defaults(func=cmd_notify_config_clear)
 
     # watch (v0.7)

@@ -22,6 +22,7 @@ import os
 import shutil
 import sys
 import unicodedata
+from pathlib import Path
 from typing import Callable
 
 try:  # termios/tty 仅 Unix;Windows 上 import arl_lite.tui 不再直接炸
@@ -477,7 +478,13 @@ class MainScreen:
             "findings": self.storage.query("findings", limit=10000),
             "correlations": self.storage.query("correlations", limit=10000),
         }
-        path = f"arl-lite-{self.storage.workspace}-export.json"
+        # 导出到 ~/.arl-lite(容器 CWD 随 --rm 销毁,家目录挂卷/可拷出)
+        export_dir = Path.home() / ".arl-lite"
+        try:
+            export_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            export_dir = Path.cwd()
+        path = export_dir / f"arl-lite-{self.storage.workspace}-export.json"
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2, default=str)
@@ -490,7 +497,13 @@ class MainScreen:
         clear_screen()
         header("生成 HTML 报告(单文件,含风险/关联/数据源健康度)")
         from ..cli_report_html import write_html_report
-        path = f"arl-lite-{self.storage.workspace}-report.html"
+        # 同 JSON 导出:写 ~/.arl-lite,容器 CWD 随 --rm 消失
+        export_dir = Path.home() / ".arl-lite"
+        try:
+            export_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            export_dir = Path.cwd()
+        path = export_dir / f"arl-lite-{self.storage.workspace}-report.html"
         try:
             out = write_html_report(self.storage, self.storage.workspace, path)
             success(f"已生成: {out} ({out.stat().st_size} bytes)")
