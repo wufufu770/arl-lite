@@ -1,6 +1,8 @@
 """arl_lite.modules.recon.domains_hosts.otx
 
-AlienVault OTX 被动子域查询模块(无需 token)。
+AlienVault OTX 被动子域查询模块。
+
+注意(实测):匿名请求也会被拒(403,反爬/区域策略),需要 OTX API key。
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ log = logging.getLogger("arl_lite.modules.otx")
 class OtxModule(BaseModule):
     name = "otx"
     category = "recon/domains-hosts"
-    description = "通过 AlienVault OTX 被动 DNS 查询子域(无需 token)"
+    description = "通过 AlienVault OTX 被动 DNS 查询子域(匿名常 403,需 OTX API key)"
     input_type = "domain"
     output_type = "domain"
     required_tools = []

@@ -2,7 +2,7 @@
 
 > **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Version](https://img.shields.io/badge/version-0.7.10-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.11-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
@@ -37,7 +37,7 @@ ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察�
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.10)
+## 架构 (v0.7.11)
 
 ```
 arl-lite (Litehouse 轻灯塔)
@@ -395,6 +395,27 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.11:实测回归修复(13 项,容器实测反馈)
+
+- **P1 MCP run_correlate 崩溃**:hits 非空时撞已删的 `target_type` 字段 →
+  AttributeError;改返回 identity;phase5 补必命中回归用例
+- **P2 关联评估上限漏检**:1000 行 → 默认 10000,规则可用 `max_rows` 覆盖;
+  聚合规则 evidence 截到前 200 行(修掉 30 万行 JSON 塞单行的隐患)
+- **P2 nuclei 启动 +45s**:关更新检查用 v3 正确旗标 `-disable-update-check`
+  (v0.7.10 误删 v2 旗标后每次运行都联网检查更新)
+- **P2 TUI 导出随容器消失**:JSON/HTML 改写 `~/.arl-lite/`(CWD 随
+  `--rm` 销毁)
+- **P3 一批**:github 报错显示格式化后 query(原为 `{target}` 字面量);
+  `export --format table -o` 真正写文件(原 0 字节);CLI 下一步提示统一
+  `arl-lite`(原为 `__main__.py`);`notify config set/show/clear` 支持 `-w`
+  (与 `notify set` 一致,per-workspace 优先、全局 fallback);`watch stop`
+  真停(stop 标记文件,运行中的 start ≤1s 优雅退出);OTX 文案纠正
+  (匿名实测 403,支持 `OTX_API_KEY` 环境变量);workspace 级聚合伪目标
+  (workspace@workspace)不再混进逐资产风险 top 榜;DNS A/AAAA evidence
+  与 target 口径一致(CNAME 链末端另存 cname_chain);nuclei finding 的
+  evidence 剔除整份模板 YAML、name 解析链补 matcher-name 兜底;dirscan
+  404 不再入库(实测 117 条入库里 115 条是 404 噪声)
+
 ## v0.7.10:上游 6 个 issue 全部修复(ARL-01..06)
 
 外部代码审查报告的 5 个实测代码缺陷 + 6 个上游未修 issue(PR#8-#13)在本版全部落地:
@@ -421,6 +442,9 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 
 ## 已知限制
 
+- **found 口径**是各源的记录数求和(混合单位):dns 计记录数、whois 计字段
+  数、portscan 计 open 端口——它反映"源活跃度",不是资产数;资产数看
+  `stats`/`query` 各表
 - **YAML 解析器**是手写的(支持 scalar/list/literal-block),复杂 YAML 可能解析失败
 - **Nuclei fallback** 模板 22 个,不如社区 5000+ 模板,但纯 stdlib 跑得动
 - **GitHub 搜索**无 token 时 60 req/h,有 token 5000 req/h

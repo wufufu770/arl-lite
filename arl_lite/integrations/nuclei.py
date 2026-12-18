@@ -68,15 +68,17 @@ def run_nuclei(
     Returns:
         ScanResult(data, error, error_type); empty data alone is not failure.
     """
-    # 旗标按 nuclei v3.11.1 实测(外部代码审查确认):
+    # 旗标按 nuclei v3.11.1 实测(外部代码审查 + 容器实测确认):
     # - v3 已无 -json(v2 旗标),JSONL 用短旗标 -j(= -jsonl)
-    # - v3 已无 -no-update-check(v2 旗标),直接移除
+    # - 关更新检查必须用 v3 的 -disable-update-check(上一版误删后,
+    #   每次启动做联网更新检查,实测空跑 +45s)
     cmd = [
         "nuclei",
         "-u", target,
         "-severity", severity,
         "-j",
         "-silent",
+        "-disable-update-check",
         "-rl", str(NUCLEI_RATE_LIMIT),
         "-c", str(NUCLEI_CONCURRENCY),
         "-no-interactsh",
@@ -111,8 +113,12 @@ def run_nuclei(
             if not isinstance(matched, str) or not matched:
                 raise ValueError("missing matched target")
             info = item.get("info") if isinstance(item.get("info"), dict) else {}
+            # name 解析链:人类可读优先(item.name → info.name → matcher-name
+            # → template-id);实测部分模板 info.name 缺失时只剩 id 可用
+            display_name = (item.get("name") or info.get("name")
+                            or item.get("matcher-name") or item.get("template-id") or "?")
             results.append({**item, "matched_at": matched,
-                            "name": item.get("name", info.get("name", item.get("template-id", "?"))),
+                            "name": display_name,
                             "severity": item.get("severity", info.get("severity", "info")),
                             "description": item.get("description", info.get("description", "")),
                             "classification": item.get("classification", info.get("classification", {}))})

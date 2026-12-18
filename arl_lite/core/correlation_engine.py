@@ -56,6 +56,9 @@ class Rule:
     # (而不是每个目标各报一条)。None = 普通逐目标规则
     count_min: int | None = None
     identity: str = "auto"  # auto / port / site / host / domain / workspace
+    # 单条 collect action 的行数评估上限(v0.7.11 起规则可覆盖;
+    # 默认 EVAL_ROW_LIMIT。超限 = 规则显式失败,保留旧风险不清空)
+    max_rows: int = 10000
     validation_errors: list[str] = field(default_factory=list)
 
 
@@ -92,7 +95,15 @@ class CorrelationEvaluation(list):
 
 # 缩进深度
 LIST_KEYS = {"collect", "cross_ref", "exclusion", "tags"}
-SCALAR_KEYS = {"name", "description", "risk", "headline", "advice", "count_min", "identity"}
+# 单条 collect action 的行数评估上限:超限 = 规则显式失败(结果缺失但
+# 不崩溃,旧风险保留)。默认 10000(v0.7.10 的 1000 在真实数据量下漏检);
+# 规则可用 max_rows 覆盖。行数爆炸由 SQL 预算(_guarded_query)兜底
+EVAL_ROW_LIMIT = 10000
+# 聚合规则(count_min)的 evidence_preview 行数上限:
+# 全量 dump 会把十万行级 JSON 塞进单条 correlations 行
+EVIDENCE_PREVIEW_CAP = 200
+
+SCALAR_KEYS = {"name", "description", "risk", "headline", "advice", "count_min", "identity", "max_rows"}
 
 
 def _unquote(s: str) -> str:
@@ -148,6 +159,11 @@ def _parse_yaml(text: str) -> Rule:
                     rule.count_min = int(v.strip())
                 except ValueError:
                     rule.validation_errors.append("invalid count_min")
+            elif pending_key == "max_rows":
+                try:
+                    rule.max_rows = max(1, int(v.strip()))
+                except ValueError:
+                    rule.validation_errors.append("invalid max_rows")
             pending_key = None
             pending_value = []
 
@@ -200,6 +216,12 @@ def _parse_yaml(text: str) -> Rule:
                         except (ValueError, TypeError):
                             log.warning(f"rule count_min value {unquoted!r} not int, ignored")
                             rule.validation_errors.append("invalid count_min")
+                    elif key == "max_rows":
+                        try:
+                            rule.max_rows = max(1, int(unquoted))
+                        except (ValueError, TypeError):
+                            log.warning(f"rule max_rows value {unquoted!r} not int, ignored")
+                            rule.validation_errors.append("invalid max_rows")
                     else:
                         setattr(rule, key, unquoted)
                 else:
@@ -340,7 +362,7 @@ def _resolve_where(where: str, target: dict) -> str:
     return where
 
 
-def _exec_action(action: RuleAction, storage) -> list[dict]:
+def _exec_action(action: RuleAction, storage, max_rows: int = EVAL_ROW_LIMIT) -> list[dict]:
     """执行一条 SQL 片段(只读,带白名单 + 执行预算)"""
     if action.table not in ALLOWED_TABLES:
         raise ValueError(f"rule action table '{action.table}' not in whitelist")
@@ -355,11 +377,11 @@ def _exec_action(action: RuleAction, storage) -> list[dict]:
             raise ValueError(f"rule {action.table} where clause rejected: {e}") from e
         sql += f" AND ({action.where})"
     # One extra row detects truncation. A partial result cannot resolve old risk.
-    sql += " ORDER BY id DESC LIMIT 1001"
+    sql += f" ORDER BY id DESC LIMIT {max_rows + 1}"
     try:
         rows = _guarded_query(storage, sql, params)
-        if len(rows) > 1000:
-            raise ValueError("collect exceeds 1000-row evaluation limit")
+        if len(rows) > max_rows:
+            raise ValueError(f"collect exceeds {max_rows}-row evaluation limit")
         return [dict(r) for r in rows]
     except Exception as e:
         raise RuntimeError(f"rule action exec failed ({action.table}): {e}") from e
@@ -444,7 +466,7 @@ def _run_rule(rule: Rule, storage) -> list[CorrelationHit]:
     collect_targets: list[dict] = []
     seen_hashes: set[tuple[str, str]] = set()
     for action in rule.collect:
-        for target in _exec_action(action, storage):
+        for target in _exec_action(action, storage, rule.max_rows):
             # Hashes identify assets within their table, not across asset types.
             asset_key = (action.table, target.get("hash") or str(sorted(target.items())))
             if asset_key not in seen_hashes:
@@ -518,7 +540,8 @@ def _run_rule(rule: Rule, storage) -> list[CorrelationHit]:
             tags=list(rule.tags),
             description=rule.description,
             matched_count=len(collect_targets),
-            evidence_preview=json.dumps(collect_targets, ensure_ascii=False, default=str),
+            evidence_preview=json.dumps(
+                collect_targets[:EVIDENCE_PREVIEW_CAP], ensure_ascii=False, default=str),
             identity="workspace",
         ))
         return hits
