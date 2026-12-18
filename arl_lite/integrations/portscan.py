@@ -78,6 +78,7 @@ async def scan_tcp(
     ports: list[int],
     timeout: float = DEFAULT_TIMEOUT,
     concurrency: int = DEFAULT_CONCURRENCY,
+    include_closed: bool = False,
 ) -> AsyncIterator[dict]:
     """纯 asyncio TCP connect 扫描(零线程)
 
@@ -88,6 +89,9 @@ async def scan_tcp(
 
     改为单线程事件循环 + Semaphore 限流:非阻塞 connect 由 loop 调度,
     DNS 只解析一次(旧线程版每个端口重复走 getaddrinfo)。
+
+    include_closed(ARL-04):refused=closed 可作"消失"证据;
+    超时/其他网络错=unknown(观测,不是 closed 事实)。
 
     Yields:
         {host, port, state, service}
@@ -102,6 +106,8 @@ async def scan_tcp(
     except socket.gaierror:
         return
 
+    # PR#10 取消语义:非阻塞 connect 本身可被 wait_for/task.cancel 打断,
+    # 无需线程池——上层 task.cancel() 即中断在途探测
     sem = asyncio.Semaphore(concurrency)
 
     async def _probe(port: int) -> dict | None:
@@ -119,8 +125,25 @@ async def scan_tcp(
                     "state": "open",
                     "service": COMMON_PORTS.get(port, "unknown"),
                 }
-            except (asyncio.TimeoutError, OSError):
-                return None
+            except asyncio.TimeoutError:
+                # 超时/被过滤 ≠ 端口关闭的证据,只是"没测出来"
+                if not include_closed:
+                    return None
+                return {"host": host, "port": port, "state": "unknown",
+                        "service": COMMON_PORTS.get(port, "unknown"), "reason": "timeout"}
+            except ConnectionRefusedError:
+                # 明确拒绝 = 可作"端口关闭"证据
+                if not include_closed:
+                    return None
+                return {"host": host, "port": port, "state": "closed",
+                        "service": COMMON_PORTS.get(port, "unknown"),
+                        "reason": "connect-error:refused"}
+            except OSError as e:
+                if not include_closed:
+                    return None
+                return {"host": host, "port": port, "state": "unknown",
+                        "service": COMMON_PORTS.get(port, "unknown"),
+                        "reason": type(e).__name__}
             finally:
                 sock.close()
 
@@ -148,6 +171,7 @@ async def scan_nmap(
     host: str,
     ports: str,
     timeout: int = 300,
+    include_closed: bool = False,
 ) -> AsyncIterator[dict]:
     """subprocess 调 nmap,解析输出
 
@@ -156,18 +180,8 @@ async def scan_nmap(
     cmd = ["nmap", "-Pn", "-p", ports, "-oG", "-", "--", host]
     log.info(f"nmap: running {' '.join(cmd)}")
 
-    def _run():
-        return subprocess.run(
-            cmd, capture_output=True, timeout=timeout, text=True
-        )
-
-    loop = asyncio.get_running_loop()
-    try:
-        result = await loop.run_in_executor(None, _run)
-    except subprocess.TimeoutExpired:
-        raise TimeoutError(f"nmap timeout after {timeout}s")
-    except FileNotFoundError:
-        raise FileNotFoundError("nmap not installed")
+    from ..core.process import run_process
+    result = await run_process(cmd, timeout=timeout)
 
     if result.returncode != 0:
         raise RuntimeError(f"nmap returned {result.returncode}: {result.stderr[:200]}")
@@ -191,8 +205,10 @@ async def scan_nmap(
                 # 畸形 token(注释/截断行)跳过,别让整个扫描报 EXC
                 continue
             state = parts[1]
-            if state != "open":
+            if state != "open" and not include_closed:
                 continue
+            if state not in ("open", "closed"):
+                state = "unknown"
             service = parts[4] if len(parts) > 4 and parts[4] else COMMON_PORTS.get(port, "unknown")
             yield {
                 "host": host,
@@ -208,6 +224,7 @@ async def scan(
     prefer: str = "auto",  # "auto" / "nmap" / "python"
     timeout_per_port: float = DEFAULT_TIMEOUT,
     concurrency: int | None = None,  # None = scan_tcp 默认;edge 档传小值
+    include_closed: bool = False,
 ) -> tuple[list[dict], str | None, str | None]:
     """端口扫描入口
 
@@ -236,7 +253,7 @@ async def scan(
     if use_nmap:
         try:
             results = []
-            async for r in scan_nmap(host, ports, timeout=300):
+            async for r in scan_nmap(host, ports, timeout=300, include_closed=include_closed):
                 results.append(r)
             return results, None, None
         except FileNotFoundError as e:
@@ -249,7 +266,8 @@ async def scan(
     try:
         results = []
         async for r in scan_tcp(host, port_list, timeout=timeout_per_port,
-                                concurrency=concurrency or DEFAULT_CONCURRENCY):
+                                concurrency=concurrency or DEFAULT_CONCURRENCY,
+                                include_closed=include_closed):
             results.append(r)
         return results, None, None
     except Exception as e:

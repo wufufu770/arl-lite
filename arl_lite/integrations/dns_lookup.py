@@ -376,7 +376,7 @@ def _parse_response(data: bytes) -> tuple[int, int, list[DNSRecord]]:
     return rcode, ancount, records
 
 
-def lookup(name: str, server: str | None = None, timeout: int = 5) -> dict:
+def lookup(name: str, server: str | None = None, timeout: int = 5, should_stop=lambda: False) -> dict:
     """查询一个域名的所有常见记录
 
     Args:
@@ -420,12 +420,20 @@ def lookup(name: str, server: str | None = None, timeout: int = 5) -> dict:
     ]
     # 旧版串行:7 类记录逐条查,墙钟 7×timeout;并发路径一次全发,
     # 单 socket select 收配,墙钟 ≈1×timeout
+    # 停止检查(PR#10):发出查询前 + 收齐后各查一次;在途 socket 由
+    # 上层 task.cancel() 兜底,这里负责不让已停任务再发起新查询
+    if should_stop():
+        raise InterruptedError("DNS lookup stopped")
     try:
         records_by_type, errors = _lookup_concurrent(server, name, timeout, rtypes)
+    except InterruptedError:
+        raise
     except Exception as e:
         return {"_status": f"error: {type(e).__name__}: {e}",
                 "A": [], "AAAA": [], "NS": [], "MX": [],
                 "TXT": [], "SOA": [], "CNAME": []}
+    if should_stop():
+        raise InterruptedError("DNS lookup stopped")
     for rtype_name, recs in records_by_type.items():
         result[rtype_name] = [r.to_dict() for r in recs]
     if errors and not any(result.values()):

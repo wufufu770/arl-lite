@@ -38,9 +38,10 @@ class DNSModule(BaseModule):
 
         try:
             # lookup 内部已是单 socket 7 类记录并发(WP5),同步 select 循环:
-            # 入线程跑,事件循环不冻结
+            # 入线程跑,事件循环不冻结;should_stop 穿透,停止后不再发新查询
             result = await asyncio.to_thread(
                 lookup, target_domain, server=dns_server, timeout=timeout,
+                should_stop=self.should_stop,
             )
         except Exception as e:
             log.exception(f"dns lookup failed: {e}")

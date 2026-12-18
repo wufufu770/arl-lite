@@ -78,7 +78,9 @@ class DirscanModule(BaseModule):
             target = f"http://{target}"
 
         timeout = int(kwargs.get("timeout", 10))
-        concurrency = int(kwargs.get("concurrency", 30))
+        # 目录爆破是高请求率操作:并发硬上限 10(外部审查建议),
+        # 默认 30 对小站是 DoS 级压力;kwargs 显式传值也压到上限内
+        concurrency = min(int(kwargs.get("concurrency", 10)), 10)
         wordlist = kwargs.get("wordlist") or DEFAULT_WORDLIST
         max_paths = int(kwargs.get("max_paths", len(wordlist)))
         paths = wordlist[:max_paths]

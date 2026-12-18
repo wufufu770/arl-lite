@@ -251,6 +251,24 @@ CREATE TABLE IF NOT EXISTS source_status (
 CREATE INDEX IF NOT EXISTS idx_source_status_task ON source_status(task_id);
 CREATE INDEX IF NOT EXISTS idx_source_status_ws_ok ON source_status(workspace_id, ok);
 
+-- One measurement per asset/source/run; current asset rows are a projection.
+-- UNKNOWN is an incomplete measurement, never evidence of disappearance.
+CREATE TABLE IF NOT EXISTS asset_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id INTEGER NOT NULL,
+    task_id INTEGER NOT NULL,
+    asset_type TEXT NOT NULL,
+    asset_hash TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('PRESENT', 'ABSENT', 'UNKNOWN')),
+    payload TEXT,
+    observed_at TEXT NOT NULL,
+    UNIQUE(workspace_id, task_id, asset_type, asset_hash, source),
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_observations_run ON asset_observations(workspace_id, task_id);
+CREATE INDEX IF NOT EXISTS idx_observations_asset ON asset_observations(workspace_id, asset_type, asset_hash, source);
+
 -- ----------------------------------------------------------------------------
 -- 9. asset_changes —— 变更事件表(真 diff,替代"定期重扫冒充监控")
 -- ----------------------------------------------------------------------------
@@ -328,12 +346,32 @@ CREATE TABLE IF NOT EXISTS correlations (
     matched_count INTEGER DEFAULT 0,
     evidence TEXT,                     -- JSON,执行引擎的中间结果
     detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'resolved')),
+    evaluated_run TEXT,                -- UUID of latest successful matching evaluation
+    resolved_run TEXT,                 -- successful evaluation that closed this hit
+    resolved_at TIMESTAMP,
     UNIQUE(workspace_id, rule_name, target),
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_correlations_ws_rule ON correlations(workspace_id, rule_name);
 CREATE INDEX IF NOT EXISTS idx_correlations_ws_risk ON correlations(workspace_id, risk DESC);
+
+-- Append-only evidence snapshots; the correlations table is the latest state.
+CREATE TABLE IF NOT EXISTS correlation_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id INTEGER NOT NULL,
+    rule_name TEXT NOT NULL,
+    target TEXT,
+    evaluated_run TEXT NOT NULL,
+    status TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    recorded_at TIMESTAMP NOT NULL,
+    UNIQUE(workspace_id, rule_name, target, evaluated_run, status),
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_correlation_history_ws_rule
+ON correlation_history(workspace_id, rule_name);
 
 -- ----------------------------------------------------------------------------
 -- 13. fingerprints —— 指纹规则缓存(避免每次重新解析 webapp.json)
