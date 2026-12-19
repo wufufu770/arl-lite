@@ -10,9 +10,46 @@ import logging
 import time
 
 from ....core.base_module import BaseModule, ModuleResult
-from ....integrations.whois_lookup import whois_query
+from ....integrations.whois_lookup import whois_query, WHOIS_SERVERS
 
 log = logging.getLogger("arl_lite.modules.whois")
+
+
+# WHOIS_SERVERS 未收录但同样按二级分配的常见后缀(只用于剥离注册域,
+# 不做 whois 服务器路由;真实根域表是 Public Suffix List 的子集,
+# 刻意保持小而准,覆盖资产侦察常见 ccTLD)
+_KNOWN_2LD = {
+    "com.cn", "net.cn", "org.cn", "gov.cn",
+    "co.uk", "org.uk", "ac.uk",
+    "co.jp", "ne.jp", "or.jp", "ac.jp",
+    "com.au", "net.au", "org.au",
+    "co.nz", "net.nz", "com.br", "com.mx",
+    "co.kr", "co.in", "net.in", "com.tw", "com.hk",
+    "com.sg", "com.tr", "com.ar",
+}
+
+
+def _registrable_domain(domain: str) -> str:
+    """剥离到可注册根域(whois 记录级别)。
+
+    whois 是根域级记录:查 www.iflydigital.com 注册局回 "No match",
+    必然失败(v0.7.14 三轮实测第 4 条)。二级 TLD(com.cn/co.jp 等)
+    按协议保 3 段——WHOIS_SERVERS 的二级键 + 上面的常见后缀表。
+    """
+    labels = [l for l in domain.split(".") if l]
+    if len(labels) <= 2:
+        return domain
+    if ".".join(labels[-2:]) in WHOIS_SERVERS or ".".join(labels[-2:]) in _KNOWN_2LD:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _usable_result(result: dict) -> bool:
+    """解析结果里有任一核心字段即算可用(与模块的无数据判定同一口径)"""
+    registrar = result.get("registrar", "?")
+    return (bool(registrar and registrar != "?")
+            or bool(result.get("creation_date"))
+            or bool(result.get("expiration_date")))
 
 
 class WhoisModule(BaseModule):
@@ -33,8 +70,9 @@ class WhoisModule(BaseModule):
         try:
             # whois_query 是同步 socket(43 端口文本协议,timeout 默认 10s):
             # 入线程跑,事件循环不冻结;should_stop 穿透到读循环
+            query_domain = target_domain
             result = await asyncio.to_thread(
-                whois_query, target_domain, timeout=timeout,
+                whois_query, query_domain, timeout=timeout,
                 should_stop=self.should_stop,
             )
         except Exception as e:
@@ -45,6 +83,26 @@ class WhoisModule(BaseModule):
                 sources=[],
                 errors=[f"{type(e).__name__}: {e}"],
             )
+
+        # 注册域回退(v0.7.14):子域查无数据 → 剥到注册根域再试一次。
+        # 限流页不回退——同一台 whois 服务器,再打一发还是限流,白耗节流窗口
+        fallback_tried = False
+        root_candidate = _registrable_domain(target_domain)
+        if ("_error" not in result and not _usable_result(result)
+                and root_candidate != target_domain
+                and not result.get("_rate_limited")):
+            log.info(f"whois: {target_domain} no data, fallback to root {root_candidate}")
+            fallback_tried = True
+            try:
+                result2 = await asyncio.to_thread(
+                    whois_query, root_candidate, timeout=timeout,
+                    should_stop=self.should_stop,
+                )
+            except Exception as e2:
+                result2 = {"_error": f"{type(e2).__name__}: {e2}"}
+            if "_error" not in result2 and _usable_result(result2):
+                result = result2
+                target_domain = root_candidate  # 数据描述的是根域,如实换名
 
         if "_error" in result:
             sr = self.make_source_result(
@@ -61,13 +119,15 @@ class WhoisModule(BaseModule):
         server = result.get("server", "?")
         registrar = result.get("registrar", "?")
         # 限流页/空壳响应:解析结果全是占位符时如实报错,不产出脏 finding
-        # (v0.7.12 起 referral 链已跟进,这里只在整条链都无数据时触发)
-        if (not registrar or registrar == "?") and not result.get("creation_date") and not result.get("expiration_date"):
+        # (v0.7.12 起 referral 链已跟进;v0.7.14 起子域还会先回退根域,
+        # 这里兜住"原域+根域都无数据"的最终失败)
+        if not _usable_result(result):
             tried = result.get("tried_servers") or [str(result.get("server"))]
+            scope = f"; root fallback {root_candidate} also no data" if fallback_tried else ""
             if result.get("_rate_limited"):
-                err = f"whois rate-limited after retries (tried: {', '.join(tried)})"
+                err = f"whois rate-limited after retries{scope} (tried: {', '.join(tried)})"
             else:
-                err = f"no usable whois data (tried: {', '.join(tried)})"
+                err = f"no usable whois data{scope} (tried: {', '.join(tried)})"
             sr = self.make_source_result(
                 data=[], source=self.name, start_time=start,
                 error=err,
@@ -143,5 +203,7 @@ class WhoisModule(BaseModule):
                 "name_servers_count": len(nservers),
                 "status_count": len(statuses),
                 "whois_servers": result.get("tried_servers", []),
+                # 子域→根域回退时如实标注(v0.7.14)
+                "whois_fallback_root": target_domain if fallback_tried else None,
             }
         )

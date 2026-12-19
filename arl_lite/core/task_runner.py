@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import time
 import json
+import socket
 import logging
 import asyncio
+import ipaddress
 import threading
 from datetime import datetime
 
@@ -20,6 +22,45 @@ from ..db.storage import Storage
 from ..modules.registry import discover_modules
 
 log = logging.getLogger("arl_lite.task_runner")
+
+
+def _resolves(host: str) -> bool:
+    """host 是否有 A/AAAA 记录(getaddrinfo);调用方负责入线程"""
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except socket.gaierror:
+        return False
+
+
+def resolve_active_target(target: str) -> tuple[str, str | None]:
+    """主动模块的目标解析兜底:裸根域无 A/AAAA 时尝试 www.<domain>。
+
+    背景(v0.7.14 三轮实测第 2 条):iflydigital.com 根域无解析记录,
+    主动模块(portscan/httpx_probe/dirscan/exposure/crawler/fingerprint/
+    tls_cert)全部 "No address associated with hostname";真实可访问的是
+    www.iflydigital.com。只处理裸域名(IP/URL/CIDR/已带 www 前缀原样返回);
+    返回 (生效目标, 回退说明);没回退时说明为 None。解析失败时返回原目标,
+    由各模块如实报 resolve 错误——不造假数据。
+    """
+    t = (target or "").strip()
+    if not t or "://" in t or "/" in t or "@" in t:
+        return t, None
+    try:
+        ipaddress.ip_address(t)
+        return t, None  # 纯 IP(v4/v6)无解析问题
+    except ValueError:
+        pass
+    if t.count(".") < 1 or t.lower().startswith("www."):
+        return t, None
+    if _resolves(t):
+        return t, None
+    www = f"www.{t}"
+    if _resolves(www):
+        log.warning(
+            f"target {t} has no A/AAAA record; active modules -> {www}")
+        return www, f"根域 {t} 无 A/AAAA 记录,主动模块已改用 {www}(被动情报模块保持原目标)"
+    return t, None
 
 
 class TaskRunner:
@@ -155,6 +196,14 @@ class TaskRunner:
 
         self._modules = selected
 
+        # v0.7.14:根域无 A/AAAA → 主动模块回退 www.<domain>(解析一次缓存,
+        # 全 task 共用;被动情报模块 input_type="domain" 保持原目标,查询参数
+        # 语义不受解析影响)
+        active_target, fallback_note = target, None
+        if any(m.input_type != "domain" for m in selected):
+            active_target, fallback_note = await asyncio.to_thread(
+                resolve_active_target, target)
+
         # 记录每个源的状态(并发前后都会写)
         # 这里预占位,结果在并发后写
 
@@ -164,6 +213,10 @@ class TaskRunner:
             log.warning(f"task {task_id} no modules selected")
         else:
             async def _run_one(mod):
+                # 主动模块吃回退后的目标(有回退时);被动模块原样
+                run_target = (active_target
+                              if fallback_note and mod.input_type != "domain"
+                              else target)
                 if mod.should_stop():
                     log.warning(f"task {task_id} stopped before {mod.name}")
                     return None
@@ -180,10 +233,10 @@ class TaskRunner:
                             sources=[], metadata={"resource_blocked": True},
                         )
                 try:
-                    log.info(f"[{mod.name}] running on {target}...")
+                    log.info(f"[{mod.name}] running on {run_target}...")
                     await mod.setup()
                     # profile 注入:各模块按需取(并发/预算/子进程开关)
-                    result = await mod.run(target, profile=self.profile)
+                    result = await mod.run(run_target, profile=self.profile)
                     if self.guard is not None:
                         trimmed, rss = self.guard.maybe_trim()
                         if trimmed:
@@ -280,6 +333,12 @@ class TaskRunner:
 
         # 6. 聚合结果
         total_found = sum(r.found for r in results)
+        meta = {"task_id": task_id, "modules_run": len(results)}
+        if fallback_note:
+            # 回退如实留痕:聚合 metadata + 各主动模块结果的 target 即回退值;
+            # 不进 errors(替换不是失败,不该把 success 翻成 False)
+            meta["active_target_fallback"] = {
+                "from": target, "to": active_target, "note": fallback_note}
         return ModuleResult(
             success=not all_errors,
             target=target,
@@ -287,5 +346,5 @@ class TaskRunner:
             duration_seconds=time.time() - started,
             sources=[s for r in results for s in r.sources],
             errors=all_errors,
-            metadata={"task_id": task_id, "modules_run": len(results)},
+            metadata=meta,
         )

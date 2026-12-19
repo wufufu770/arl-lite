@@ -2,7 +2,7 @@
 
 > **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Version](https://img.shields.io/badge/version-0.7.13-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.14-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
@@ -37,7 +37,7 @@ ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察�
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.13)
+## 架构 (v0.7.14)
 
 ```
 arl-lite (Litehouse 轻灯塔)
@@ -395,6 +395,35 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.14:第三轮实测修复(4 项,v0.7.13 45 资产实测反馈)
+
+- **测试红灯 → 确定化**:test_resources.py 仍断言 `get_profile(None)` 恒等
+  default,v0.7.13 自动档让断言依赖宿主机真实内存(8GB 开发机全绿、
+  1.6GiB 测试机落 vps 红灯)。改为内存桩(8192/1536/512MB 三档边界 +
+  读不到内存兜底 default),任何机器结果一致
+- **根域无 A/AAAA → 主动模块回退 www**:iflydigital.com 根域无解析记录,
+  主动模块全部 "No address associated with hostname",真实可访问的却是
+  www.iflydigital.com。TaskRunner 在派发前统一解析一次:裸根域无 A/AAAA
+  时,url/host/site 类主动模块改用 `www.<domain>`,被动情报模块(domain
+  类)保持原目标(查询参数语义不受解析影响);替换如实留痕——聚合
+  metadata `active_target_fallback`、CLI 收尾打印 target fallback、
+  各模块结果 target 即回退值。都解析不了时原样返回,模块照旧报 resolve
+  错误,不造假数据
+- **子域 whois 必然失败 → 注册域回退**:whois 是根域级记录,查
+  www.example.com 注册局回 "No match"。先按原目标查,无数据(非限流)
+  自动剥到注册根域再试一次(二级 TLD 如 com.cn/co.jp 保 3 段);finding
+  落在根域 + metadata `whois_fallback_root` 标注;限流页不回退(同一台
+  服务器再打一发还是限流,省节流窗口);两次都无数据时报错注明
+  "root fallback ... also no data"
+- **httpx 黑洞端口尾部耗时 → 补发预算裁剪**:宽限竞速下黑洞端口墙钟
+  仍是 grace + timeout(实测 8443 无响应 15.1s)。宽限期到期才补发的
+  scheme 改用 `max(timeout/2, timeout - grace)` 预算——真实 web 服务远
+  快于此必应答,黑洞端口等谁都没响应;链路墙钟收敛回 ≈ 单次 timeout
+  (10s),快速失败路径不受影响(仍全额预算)
+
+回归:tests/test_v07_14.py(24 checks,全离线:monkeypatch + 本地黑洞
+socket/refused 端口/live HTTP 服务器)。
+
 ## v0.7.13:第二轮实测优化(9 项,v0.7.12 45 资产实测反馈)
 
 - **P1 关联规则 10 万级漏检 → 流式评估**:纯聚合规则(count_min,无
@@ -513,9 +542,13 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
   `stats`/`query` 各表
 - **tls_cert found 只计 SAN 显式子域**:证书仅含通配符/根域时 found=0,
   行为正确(通配符给不出确定子域),非缺陷
-- **whois 上限受注册局政策约束**:节流 + referral 链 + 限速重试后,部分
-  TLD(.cn 部分注册商、小众 TLD)仍可能无公开 whois 或严格限速,
-  错误信息按 rate-limited / no usable data 区分
+- **whois 上限受注册局政策约束**:节流 + referral 链 + 限速重试 + 子域
+  注册域回退后,部分 TLD(.cn 部分注册商、小众 TLD)仍可能无公开 whois
+  或严格限速,错误信息按 rate-limited / no usable data 区分
+- **www 回退只换主动模块的目标串**:根域无 A/AAAA 时 portscan/httpx/
+  dirscan/exposure/crawler/fingerprint/tls_cert 用 `www.<domain>`,但
+  子域枚举/证书透明度等被动源仍以原根域为准——若 www 是独立资产,其
+  子域不会因此被动发现
 - **crt.sh 高峰失败属外部服务**:重试预算 3 次 2/4/8s 拉满自愈窗口,
   长时间 502 无法在客户端根治
 - **YAML 解析器**是手写的(支持 scalar/list/literal-block),复杂 YAML 可能解析失败
@@ -546,10 +579,11 @@ test_arl_04.py          逐轮观测日志/watch 归因        ★ v0.7.10
 test_arl_05.py          关联身份/生命周期/迁移         ★ v0.7.10
 test_v07_12.py          catch-all 基线/whois 链/scheme/TLS 降级 ★ v0.7.12
 test_v07_13.py          流式关联/归一化基线/节流/竞速/自动档   ★ v0.7.13
+test_v07_14.py          www 回退/whois 注册域回退/黑洞裁剪     ★ v0.7.14
 test_edge.py            边界
 test_concurrency.py     并发 + 隔离
 
-19 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
+20 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
 ```
 
 ## Roadmap (2026-09 调研结论)

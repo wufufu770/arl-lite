@@ -74,15 +74,29 @@ def test_profiles_spec():
     assert PROFILES["edge"].nuclei_default is False
     ok("edge: mmap 关 + nuclei 子进程默认关")
 
-    # get_profile 边界
-    assert get_profile(None) is PROFILES["default"]
-    assert get_profile("") is PROFILES["default"]
+    # get_profile 边界。None/'' 自 v0.7.13 起按宿主内存自动选档,
+    # 断言必须打内存桩确定化——不能依赖宿主机真实 RAM(实测:8GB 开发机
+    # 全绿、1.6GiB 测试机落 vps 直接红灯,见三轮实测报告第 1 条)
+    from arl_lite.core import profiles as _pm
+    _orig_detect = _pm.detect_mem_total_mb
+    try:
+        for _mb, _want in ((8192, "default"), (1536, "vps"), (512, "edge")):
+            _pm.detect_mem_total_mb = lambda mb=_mb: mb
+            got = get_profile(None)
+            assert got.name == _want, f"MemTotal={_mb}MB: {got.name} != {_want}"
+            got2 = get_profile("")
+            assert got2 is got, f"'' 与 None 应同走自动档: {got2.name} != {got.name}"
+        # 读不到内存(非 Linux/容器)→ default 兜底
+        _pm.detect_mem_total_mb = lambda: None
+        assert get_profile(None) is PROFILES["default"], "detect=None 应兜底 default"
+    finally:
+        _pm.detect_mem_total_mb = _orig_detect
     try:
         get_profile("nope")
         fail("未知名应 ValueError")
     except ValueError as e:
         assert "available" in str(e) and "edge" in str(e), str(e)
-    ok("get_profile: None/'' → default;未知名 ValueError 带可选列表")
+    ok("get_profile: 自动档三档边界(桩)+ 无内存信息兜底;未知名 ValueError")
 
     # storage_tuning 形状
     t = get_profile("edge").storage_tuning()
@@ -189,6 +203,7 @@ class _FakeModule:
     """离线假模块:验证 guard 拦截与 profile 注入契约,不碰网络"""
     name = "dummy"
     category = "recon"
+    input_type = "domain"  # v0.7.14 起 TaskRunner 按此分流 www 回退目标
     ran = False
     got_profile = None
 

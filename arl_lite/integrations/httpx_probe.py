@@ -280,10 +280,10 @@ async def probe(
     # (生成器被取消/关闭时同样走这里,PR#10 的取消语义即由这条 finally 落地)。
     pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="httpx")
 
-    async def _attempt(scheme: str, h: str, p: int) -> dict:
+    async def _attempt(scheme: str, h: str, p: int, t: float | None = None) -> dict:
         """单 scheme 探测;网络错(无响应)返回带 error 的行"""
         url = f"{scheme}://{h}:{p}"
-        r = await loop.run_in_executor(pool, _do_request, url, timeout)
+        r = await loop.run_in_executor(pool, _do_request, url, t or timeout)
         if r.get("error") and not r.get("status"):
             return {"url": url, "error": r["error"], "status": 0}
         # HTTP 错(4xx/5xx)也算"站点存活",保留
@@ -303,19 +303,26 @@ async def probe(
         }
 
     # 宽限竞速(v0.7.13):规范 scheme 先发;超宽限期未决或已快速失败,
-    # 其余 scheme 才并行发出。墙钟 ≤ 4s + 单次超时(串行链是 2×超时,
-    # 实测整轮 +21% 的主要成本),规范 scheme 命中仍 = 单请求
+    # 其余 scheme 才并行发出。规范 scheme 命中仍 = 单请求。
+    # v0.7.14 黑洞尾部裁剪(三轮实测第 3 条:8443 无响应仍 15.1s):
+    # 宽限期到期才补发的请求,预算用 max(timeout/2, timeout - grace)——
+    # 真实 web 服务远快于此必应答,黑洞端口则谁也等不来响应;链路墙钟
+    # 收敛回 ≈ 单次 timeout(10s),不再是 grace + timeout(14~15s)
     async def _one_chain(h: str, p: int, chain: list[str]) -> dict | None:
         first = asyncio.ensure_future(_attempt(chain[0], h, p))
         done, pending = await asyncio.wait([first], timeout=_FALLBACK_GRACE)
         last_err: dict | None = None
+        grace_expired = not done
         if done:
             r = first.result()
             if not r.get("error"):
                 return r
             # 快速失败(TLS RST/refused 等):记下,立即并行兜底
             last_err = r
-        tasks = [asyncio.ensure_future(_attempt(s, h, p)) for s in chain[1:]]
+        fb_timeout = (max(timeout / 2.0, timeout - _FALLBACK_GRACE)
+                      if grace_expired else timeout)
+        tasks = [asyncio.ensure_future(_attempt(s, h, p, fb_timeout))
+                 for s in chain[1:]]
         all_pending = list(pending) + tasks
         winner = None
         for aw in asyncio.as_completed(all_pending):

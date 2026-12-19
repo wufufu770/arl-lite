@@ -273,6 +273,11 @@ def cmd_run(args) -> int:
         print(f"[!] errors: {len(result.errors)}")
         for e in result.errors[:5]:
             print(f"    - {e}")
+    # 目标回退如实告知(v0.7.14):根域无解析、主动模块换了 www.<domain>,
+    # 被动情报模块仍是原目标——用户必须知道结果里有两套目标串
+    _fb = (result.metadata or {}).get("active_target_fallback") or {}
+    if _fb:
+        print(f"[i] target fallback: {_fb.get('note', '')}")
     # 显示每源状态(零假数据纪律)— source_status 由 TaskRunner 自动入库
     if result.sources:
         print()
