@@ -58,6 +58,9 @@ class Rule:
     identity: str = "auto"  # auto / port / site / host / domain / workspace
     # 单条 collect action 的行数评估上限(v0.7.11 起规则可覆盖;
     # 默认 EVAL_ROW_LIMIT。超限 = 规则显式失败,保留旧风险不清空)
+    # v0.7.13:纯聚合规则(count_min,无 cross_ref/exclusion)改走流式
+    # 分块累计,不再受此上限约束(10 万级域名实测曾误判截断);本上限
+    # 仍约束逐目标规则和带逐行过滤的聚合规则
     max_rows: int = 10000
     validation_errors: list[str] = field(default_factory=list)
 
@@ -362,6 +365,89 @@ def _resolve_where(where: str, target: dict) -> str:
     return where
 
 
+# 流式评估(v0.7.13):count_min 规则(无 cross_ref/exclusion)不再一次性
+# 拉 max_rows 行判定截断,而是分块游标累计——10 万级域名实测曾把
+# subdomain_count_high 打成 "collect exceeds 10000-row evaluation limit"
+# (规则失败 → 旧风险保留 → 泄到 risk top)。计数只花 O(chunk) 内存。
+_STREAM_CHUNK = 5000
+_EVAL_HARD_CAP = 1_000_000  # 流式安全顶:超过仍显式失败(防病态全表循环)
+
+
+def _stream_collect(rule: Rule, storage) -> tuple[int, list[dict]]:
+    """分块累计 count_min 规则的 collect 行数。
+
+    返回 (总行数, evidence 预览样本);行数无上限(硬顶除外),预算
+    只花在每块 _STREAM_CHUNK 行上。表/where 校验与 _exec_action 同源。
+    """
+    total = 0
+    preview: list[dict] = []
+    for action in rule.collect:
+        if action.table not in ALLOWED_TABLES:
+            raise ValueError(f"rule action table '{action.table}' not in whitelist")
+        base = f"SELECT * FROM {action.table} WHERE workspace_id = ?"
+        params: list = [storage.workspace_id]
+        if action.where and action.where.strip():
+            from ..db.storage import check_filter_sql
+            try:
+                check_filter_sql(action.where)
+            except ValueError as e:
+                raise ValueError(f"rule {action.table} where clause rejected: {e}") from e
+            base += f" AND ({action.where})"
+        last_id = None
+        while True:
+            sql = base
+            p = list(params)
+            if last_id is not None:
+                sql += " AND id < ?"   # keyset 分页(id DESC),OFFSET 不随深度变慢
+                p.append(last_id)
+            sql += " ORDER BY id DESC LIMIT ?"
+            p.append(_STREAM_CHUNK)
+            try:
+                rows = _guarded_query(storage, sql, p)
+            except Exception as e:
+                raise RuntimeError(f"rule action exec failed ({action.table}): {e}") from e
+            if not rows:
+                break
+            total += len(rows)
+            if len(preview) < EVIDENCE_PREVIEW_CAP:
+                preview.extend(dict(r) for r in rows[:EVIDENCE_PREVIEW_CAP - len(preview)])
+            if total > _EVAL_HARD_CAP:
+                raise RuntimeError(f"collect exceeds {_EVAL_HARD_CAP}-row hard cap")
+            last_id = rows[-1]["id"]
+            if len(rows) < _STREAM_CHUNK:
+                break
+    return total, preview
+
+
+def _run_pure_count_rule(rule: Rule, storage) -> list[CorrelationHit]:
+    """纯聚合规则:流式累计行数,≥ count_min 出一条 workspace 级命中。
+
+    零行也完成表/where 校验(_stream_collect 在分页前构造并校验 SQL),
+    语义与逐行路径一致:合法的零命中才有资格关闭旧风险。
+    """
+    count, preview = _stream_collect(rule, storage)
+    if count < rule.count_min:
+        return []
+    target = {"aggregate": "workspace", "count": count}
+    try:
+        headline = rule.headline.format(count=count)
+    except Exception:
+        headline = rule.headline
+    return [CorrelationHit(
+        rule_name=rule.name,
+        risk=rule.risk,
+        target=target,
+        headline=headline,
+        advice=rule.advice,
+        tags=list(rule.tags),
+        description=rule.description,
+        matched_count=count,
+        evidence_preview=json.dumps(
+            preview[:EVIDENCE_PREVIEW_CAP], ensure_ascii=False, default=str),
+        identity="workspace",
+    )]
+
+
 def _exec_action(action: RuleAction, storage, max_rows: int = EVAL_ROW_LIMIT) -> list[dict]:
     """执行一条 SQL 片段(只读,带白名单 + 执行预算)"""
     if action.table not in ALLOWED_TABLES:
@@ -461,6 +547,12 @@ def _run_rule(rule: Rule, storage) -> list[CorrelationHit]:
     if not rule.name:
         return []
     hits: list[CorrelationHit] = []
+
+    # 纯聚合规则(count_min,无逐行过滤):流式分块累计,行数不设
+    # max_rows 上限(10 万级域名不再误判截断);带 cross_ref/exclusion 的
+    # 聚合规则仍走下方逐行路径(逐行探测天然有 N+1 成本,保留 max_rows)
+    if rule.count_min is not None and not rule.cross_ref and not rule.exclusion:
+        return _run_pure_count_rule(rule, storage)
 
     # 1. 收集所有 collect 命中
     collect_targets: list[dict] = []

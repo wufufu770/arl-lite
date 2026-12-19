@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 import time
 
@@ -42,7 +43,9 @@ class NucleiModule(BaseModule):
         timeout = int(kwargs.get("timeout", 300))
         severity = kwargs.get("severity", "info,low,medium,high,critical")
         tags = kwargs.get("tags", "")
-        templates = kwargs.get("templates", "")  # custom templates dir
+        # 自定义模板目录:config/kwargs 优先,回落 ARL_NUCLEI_TEMPLATES 环境变量
+        # (v0.7.13:此前只能本地补丁硬编码,容器/多环境部署没法带模板目录)
+        templates = kwargs.get("templates") or os.environ.get("ARL_NUCLEI_TEMPLATES", "")
 
         # 1. 有二进制走 nuclei,失败如实上报(ARL-01):不降级、不发起第二种
         #    测量——timeout/进程错/坏行都保留在 ScanResult.error,"真实零命中"

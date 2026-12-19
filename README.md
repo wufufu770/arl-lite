@@ -2,7 +2,7 @@
 
 > **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Version](https://img.shields.io/badge/version-0.7.12-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.13-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
@@ -37,7 +37,7 @@ ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察�
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.12)
+## 架构 (v0.7.13)
 
 ```
 arl-lite (Litehouse 轻灯塔)
@@ -395,6 +395,42 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.13:第二轮实测优化(9 项,v0.7.12 45 资产实测反馈)
+
+- **P1 关联规则 10 万级漏检 → 流式评估**:纯聚合规则(count_min,无
+  cross_ref/exclusion)不再一次性拉满 max_rows 行判截断,改 keyset 分页
+  分块累计(5000 行/块),行数无上限(硬顶 100 万防病态循环,超限仍显式
+  失败)。实测 12 万行内 subdomain_count_high 从"collect exceeds 10000-row"
+  变为完整计数;带逐行过滤的聚合规则保留原上限语义。这条也顺带修掉
+  risk top 的遗留 aggregate 泄漏源(规则失败 → 旧风险保留)
+- **P1 exposed_path 仍 64 条 → 三级归一化基线 + 405 排除**:新增 nonce
+  归一化 hash(时间戳/请求 ID/hex 令牌归一后比对,专治阿里云 WAF 动态
+  405 页)+ 基线 3 条(容忍单条抖动)+ 近似模板组(≥2 条同 status 基线
+  互异即动态模板,同 status + 长度近似判模板);405 不再 interesting
+  (GET 探测的 405 是 WAF 方法级噪声);401/403 标题分档为 "Path
+  protected"(不再统称 exposed),severity 仍为 info
+- **P1 whois 40/45 失败 → 全局节流**:注册局按来源 IP 限速,45 资产并发
+  查询整批撞限速页;查询间隔下限 1.2s,限速页退避 2s/4s 重试 2 次,
+  错误信息区分 rate-limited / no usable data(关联 issue 全量数据可用性
+  上限仍受注册局政策约束)
+- **P1 httpx_probe 64% 失败 + 整轮 +21% → 宽限竞速**:v0.7.12 串行链是
+  耗时回退主因;改为规范 scheme 先发、4s 宽限期内未决或快速失败才并行
+  发兜底 scheme,墙钟 ≤ 宽限期 + 单次超时。另增老 TLS 放宽重试
+  (TLS1.0/SECLEVEL=0,5 个 TLS version error 资产可探到,打标
+  tls_verified=False)
+- **crt.sh 20/45 失败 → 重试加深**:3 次 2/4/8s 退避(免费公共服务,
+  高峰失败属外部依赖限制,只拉满"抖动自愈"窗口)
+- **portscan 多 IP 302s → 并发扫**:同域名解析出的多 IP 并发扫(≤4),
+  每主机内部端口并发不变
+- **default 档位 OOM 风险 → 自动档**:未显式 --profile 时按总内存自动选
+  (≥2GB default / ≥1GB vps / <1GB edge;读不到则 default)。实测
+  1.6GiB/398MB 可用机器自动落 vps
+- **ARL_NUCLEI_TEMPLATES 官方化**:自定义 nuclei 模板目录支持环境变量
+  (config/kwargs 优先),不再需要本地补丁
+- **risk top 口径**:target_type 为 workspace 老口径、遗留 JSON-dict 串
+  的行同样不进逐资产 top 榜与 unique_targets 计数(历史行在规则失败时
+  曾永挂 top 榜)
+
 ## v0.7.12:实测优化(6 项,单资产级实测反馈)
 
 148 次运行零崩溃(RSS ~115MB / DB 9.8MB)后的第一轮纯优化,全部对齐实测数据:
@@ -475,8 +511,17 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - **found 口径**是各源的记录数求和(混合单位):dns 计记录数、whois 计字段
   数、portscan 计 open 端口——它反映"源活跃度",不是资产数;资产数看
   `stats`/`query` 各表
+- **tls_cert found 只计 SAN 显式子域**:证书仅含通配符/根域时 found=0,
+  行为正确(通配符给不出确定子域),非缺陷
+- **whois 上限受注册局政策约束**:节流 + referral 链 + 限速重试后,部分
+  TLD(.cn 部分注册商、小众 TLD)仍可能无公开 whois 或严格限速,
+  错误信息按 rate-limited / no usable data 区分
+- **crt.sh 高峰失败属外部服务**:重试预算 3 次 2/4/8s 拉满自愈窗口,
+  长时间 502 无法在客户端根治
 - **YAML 解析器**是手写的(支持 scalar/list/literal-block),复杂 YAML 可能解析失败
-- **Nuclei fallback** 模板 22 个,不如社区 5000+ 模板,但纯 stdlib 跑得动
+- **Nuclei fallback** 模板 22 个,不如社区 5000+ 模板,但纯 stdlib 跑得动;
+  完整社区模板目录可用 `ARL_NUCLEI_TEMPLATES=/path/to/templates` 挂载
+  (config/kwargs 的 templates 参数优先)
 - **GitHub 搜索**无 token 时 60 req/h,有 token 5000 req/h
 - **AI 集成**不持久化对话历史(每次 stateless)
 - **批量入库**目前 6 表,其他表仍需逐行
@@ -500,10 +545,11 @@ test_arl_03.py          watch 配置持久化               ★ v0.7.10
 test_arl_04.py          逐轮观测日志/watch 归因        ★ v0.7.10
 test_arl_05.py          关联身份/生命周期/迁移         ★ v0.7.10
 test_v07_12.py          catch-all 基线/whois 链/scheme/TLS 降级 ★ v0.7.12
+test_v07_13.py          流式关联/归一化基线/节流/竞速/自动档   ★ v0.7.13
 test_edge.py            边界
 test_concurrency.py     并发 + 隔离
 
-18 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
+19 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
 ```
 
 ## Roadmap (2026-09 调研结论)

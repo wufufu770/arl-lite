@@ -64,10 +64,14 @@ class WhoisModule(BaseModule):
         # (v0.7.12 起 referral 链已跟进,这里只在整条链都无数据时触发)
         if (not registrar or registrar == "?") and not result.get("creation_date") and not result.get("expiration_date"):
             tried = result.get("tried_servers") or [str(result.get("server"))]
+            if result.get("_rate_limited"):
+                err = f"whois rate-limited after retries (tried: {', '.join(tried)})"
+            else:
+                err = f"no usable whois data (tried: {', '.join(tried)})"
             sr = self.make_source_result(
                 data=[], source=self.name, start_time=start,
-                error=f"no usable whois data (tried: {', '.join(tried)})",
-                error_type="parse",
+                error=err,
+                error_type="rate_limit" if result.get("_rate_limited") else "parse",
             )
             return ModuleResult(
                 success=sr.ok, target=target, found=0,

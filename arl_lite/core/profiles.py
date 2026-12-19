@@ -68,9 +68,35 @@ PROFILES: dict[str, ResourceProfile] = {
 }
 
 
+def detect_mem_total_mb() -> int | None:
+    """读 /proc/meminfo 的 MemTotal(Linux);读不到返回 None(非 Linux/容器特殊)"""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def get_profile(name: str | None) -> ResourceProfile:
-    """按名取档;None → default;未知名 ValueError(带可选列表,CLI 好提示)"""
+    """按名取档;None → 按总内存自动选档;未知名 ValueError(带可选列表)。
+
+    自动档(v0.7.13 实测:default 假设 ≥1.5GB,1.6GiB 总内存/398MB 可用的
+    机器硬套 default 有 OOM 风险,必须显式 --profile 才安全):
+      MemTotal ≥ 2048MB → default;≥ 1024MB → vps;< 1024MB → edge
+    读不到内存信息(非 Linux)→ default(2GB 设计基线)。
+    显式传入 --profile 时以用户为准,不做自动降档。
+    """
     if name is None or name == "":
+        mb = detect_mem_total_mb()
+        if mb is None:
+            return PROFILES["default"]
+        if mb < 1024:
+            return PROFILES["edge"]
+        if mb < 2048:
+            return PROFILES["vps"]
         return PROFILES["default"]
     p = PROFILES.get(name)
     if p is None:

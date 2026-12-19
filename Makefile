@@ -1,17 +1,18 @@
 .PHONY: help install test test1 test2 test3 test-edge test-concurrency test-fixes test-capabilities test-resources clean run query stats version tools correlate monitor risk tui all-in-one
 
 help:
-	@echo "arl-lite Makefile v0.7.12"
+	@echo "arl-lite Makefile v0.7.13"
 	@echo ""
 	@echo "  make install        安装 arl-lite 本体"
-	@echo "  make test           跑全部 18 套测试(phase1-7 + fixes + capabilities"
-	@echo "                      + resources + edge + concurrency + v0712)"
+	@echo "  make test           跑全部 19 套测试(phase1-7 + fixes + capabilities"
+	@echo "                      + resources + edge + concurrency + v0712 + v0713)"
 	@echo "  make test1          Phase 1 基础测试"
 	@echo "  make test2          Phase 2 集成测试(需网络)"
 	@echo "  make test3          Phase 3 关联/监控/调度/TUI/风险"
 	@echo "  make test-edge      边界测试"
 	@echo "  make test-concurrency  并发测试"
 	@echo "  make test-v0712    v0.7.12 实测优化回归(catch-all/whois 链/scheme/TLS)"
+	@echo "  make test-v0713    v0.7.13 实测优化回归(流式关联/归一化基线/节流/竞速)"
 	@echo "  make test-fixes     bug 回归(外部审查确认项)"
 	@echo "  make test-capabilities  能力包(crawler/tls/takeover/exposure,109 检查)"
 	@echo "  make test-resources 资源档位/看门狗/robots/品牌"
@@ -22,10 +23,13 @@ help:
 install:
 	bash install.sh
 
-test: test1 test2 test3 test4 test5 test6 test7 test-fixes test-capabilities test-resources test-edge test-concurrency test-v0712
+test: test1 test2 test3 test4 test5 test6 test7 test-fixes test-capabilities test-resources test-edge test-concurrency test-v0712 test-v0713
 
 test-v0712:
 	PYTHONPATH=. python3 tests/test_v07_12.py
+
+test-v0713:
+	PYTHONPATH=. python3 tests/test_v07_13.py
 
 test-fixes:
 	PYTHONPATH=. python3 tests/test_fixes.py

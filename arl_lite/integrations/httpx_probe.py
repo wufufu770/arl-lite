@@ -26,6 +26,9 @@ log = logging.getLogger("arl_lite.integrations.httpx_probe")
 
 DEFAULT_TIMEOUT = 10
 DEFAULT_CONCURRENCY = 50
+# 规范 scheme 的宽限期(秒):超时未决即并行发出兜底 scheme
+# (v0.7.13;串行链实测单资产 80-160s,整轮 +21%)
+_FALLBACK_GRACE = 4.0
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) arl-lite/0.2"
 
 TITLE_RE = re.compile(r"<title[^>]*>([^<]+)</title>", re.IGNORECASE | re.DOTALL)
@@ -38,6 +41,21 @@ def _ssl_context(verify: bool = True) -> ssl.SSLContext:
     if not verify:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _legacy_ssl_context() -> ssl.SSLContext:
+    """老 TLS 资产上下文(v0.7.13 实测 5 个 TLS version error:设备只开
+    TLS1.0/1.1 或旧套件)。放宽版本下限 + SECLEVEL=0,不校验证书——
+    能探到存活与指纹,信道未验证,调用方按 tls_verified=False 打标"""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1
+        ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+    except (ssl.SSLError, ValueError, OSError):
+        pass  # 老版本 Python/OpenSSL 不支持时退默认(比不做这次重试强)
     return ctx
 
 
@@ -56,17 +74,26 @@ def _do_request(url: str, timeout: int) -> dict:
             # 先按正常方式校验证书,失败(自签/过期)再降级重试并打标,
             # 避免 MITM 伪造 title/Server 污染指纹与关联分析。
             # 注意 urllib 对证书错误抛的是 URLError(包裹 reason),不是
-            # 裸 SSLCertVerificationError——只接后者会让降级成死代码
+            # 裸 SSLCertVerificationError——只接后者会让降级成死代码。
+            # v0.7.13:TLS 版本/协议错误(老设备只开 TLS1.0/1.1)用放宽
+            # 上下文重试一次,同样打标
             try:
                 resp_ctx = _ssl_context(verify=True)
                 resp = urllib.request.urlopen(req, timeout=timeout, context=resp_ctx)
                 tls_verified: bool | None = True
-            except (ssl.SSLCertVerificationError, urllib.error.URLError) as e:
+            except (ssl.SSLCertVerificationError, urllib.error.URLError, ssl.SSLError) as e:
                 reason = getattr(e, "reason", e)
-                if not isinstance(e, ssl.SSLCertVerificationError) and not isinstance(reason, ssl.SSLCertVerificationError):
-                    raise  # 非证书类网络错,交给外层统一处理
-                resp = urllib.request.urlopen(req, timeout=timeout, context=_ssl_context(verify=False))
-                tls_verified = False
+                cert_err = (isinstance(e, ssl.SSLCertVerificationError)
+                            or isinstance(reason, ssl.SSLCertVerificationError))
+                tls_err = isinstance(e, ssl.SSLError) or isinstance(reason, ssl.SSLError)
+                if cert_err:
+                    resp = urllib.request.urlopen(req, timeout=timeout, context=_ssl_context(verify=False))
+                    tls_verified = False
+                elif tls_err:
+                    resp = urllib.request.urlopen(req, timeout=timeout, context=_legacy_ssl_context())
+                    tls_verified = False
+                else:
+                    raise  # 非证书/TLS 类网络错,交给外层统一处理
         else:
             resp = urllib.request.urlopen(req, timeout=timeout, context=None)
             tls_verified = None
@@ -253,32 +280,58 @@ async def probe(
     # (生成器被取消/关闭时同样走这里,PR#10 的取消语义即由这条 finally 落地)。
     pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="httpx")
 
+    async def _attempt(scheme: str, h: str, p: int) -> dict:
+        """单 scheme 探测;网络错(无响应)返回带 error 的行"""
+        url = f"{scheme}://{h}:{p}"
+        r = await loop.run_in_executor(pool, _do_request, url, timeout)
+        if r.get("error") and not r.get("status"):
+            return {"url": url, "error": r["error"], "status": 0}
+        # HTTP 错(4xx/5xx)也算"站点存活",保留
+        body = r.get("body", "")
+        return {
+            "url": url,
+            "tls_verified": r.get("tls_verified"),
+            "host": h,
+            "port": p,
+            "scheme": scheme,
+            "status": r.get("status", 0),
+            "title": _extract_title(body) if body else "",
+            "server": r.get("server", ""),
+            "tech": _extract_tech(r),
+            "content_length": r.get("content_length", 0),
+            "content_type": r.get("content_type", ""),
+        }
+
+    # 宽限竞速(v0.7.13):规范 scheme 先发;超宽限期未决或已快速失败,
+    # 其余 scheme 才并行发出。墙钟 ≤ 4s + 单次超时(串行链是 2×超时,
+    # 实测整轮 +21% 的主要成本),规范 scheme 命中仍 = 单请求
     async def _one_chain(h: str, p: int, chain: list[str]) -> dict | None:
+        first = asyncio.ensure_future(_attempt(chain[0], h, p))
+        done, pending = await asyncio.wait([first], timeout=_FALLBACK_GRACE)
         last_err: dict | None = None
-        for scheme in chain:
-            url = f"{scheme}://{h}:{p}"
-            r = await loop.run_in_executor(pool, _do_request, url, timeout)
-            if r.get("error") and not r.get("status"):
-                # 网络错(无响应):换另一 scheme 兜底;两 scheme 全败才按
-                # include_errors 透传给调用方——传输层观测不完整 ≠ 有效
-                # 阴性,不静默丢弃(ARL-01)
-                last_err = {"url": url, "error": r["error"], "status": 0}
-                continue
-            # HTTP 错(4xx/5xx)也算"站点存活",保留
-            body = r.get("body", "")
-            return {
-                "url": url,
-                "tls_verified": r.get("tls_verified"),
-                "host": h,
-                "port": p,
-                "scheme": scheme,
-                "status": r.get("status", 0),
-                "title": _extract_title(body) if body else "",
-                "server": r.get("server", ""),
-                "tech": _extract_tech(r),
-                "content_length": r.get("content_length", 0),
-                "content_type": r.get("content_type", ""),
-            }
+        if done:
+            r = first.result()
+            if not r.get("error"):
+                return r
+            # 快速失败(TLS RST/refused 等):记下,立即并行兜底
+            last_err = r
+        tasks = [asyncio.ensure_future(_attempt(s, h, p)) for s in chain[1:]]
+        all_pending = list(pending) + tasks
+        winner = None
+        for aw in asyncio.as_completed(all_pending):
+            r = await aw
+            if not r.get("error"):
+                winner = r
+                break
+            last_err = r
+        # 全败/分出胜负后:未决任务取消(线程无法强杀,由超时自灭,不再等待)
+        for t in all_pending:
+            if not t.done():
+                t.cancel()
+        if winner is not None:
+            return winner
+        # 全 scheme 网络错才按 include_errors 透传——传输层观测不完整
+        # ≠ 有效阴性,不静默丢弃(ARL-01)
         return last_err if include_errors else None
 
     try:

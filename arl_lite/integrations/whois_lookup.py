@@ -9,10 +9,18 @@ from __future__ import annotations
 import logging
 import re
 import socket
+import threading
 import time
 from typing import Optional
 
 log = logging.getLogger("arl_lite.integrations.whois_lookup")
+
+# 全局节流(v0.7.13 实测:45 资产并发 whois,注册局按来源 IP 限速,
+# 40/45 撞限速页/无数据)。注册局普遍容忍 ~1 QPS/来源,查询间隔
+# 下限 1.2s;测试可置 0 关闭
+_THROTTLE_LOCK = threading.Lock()
+_LAST_QUERY_TS = 0.0
+_MIN_QUERY_INTERVAL = 1.2
 
 # 公共 WHOIS server
 WHOIS_SERVERS = {
@@ -137,6 +145,18 @@ _REFERRAL_RE = re.compile(
 )
 
 
+def _throttle() -> None:
+    """全局最小查询间隔(跨线程);_MIN_QUERY_INTERVAL <= 0 时直通"""
+    global _LAST_QUERY_TS
+    if _MIN_QUERY_INTERVAL <= 0:
+        return
+    with _THROTTLE_LOCK:
+        wait = _MIN_QUERY_INTERVAL - (time.monotonic() - _LAST_QUERY_TS)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_QUERY_TS = time.monotonic()
+
+
 def _query_one(domain: str, server: str, timeout: int,
                should_stop=lambda: False) -> tuple[str, str]:
     """对单个 WHOIS server 发起查询,返回 (response_text, error)"""
@@ -243,11 +263,12 @@ def whois_query(domain: str, server: Optional[str] = None, timeout: int = 10, sh
         seen.add(current.lower())
         tried.append(current)
 
-        limit_retried = False
+        limit_retries = 0
         while True:
             if should_stop():
                 return {"domain": domain, "server": current,
                         "tried_servers": tried, "_error": "WHOIS stopped"}
+            _throttle()  # 注册局按来源 IP 限速,45 资产并发会整批撞页
             response, err = _query_one(domain, current, timeout, should_stop)
             if err:
                 return {"domain": domain, "server": current,
@@ -255,10 +276,10 @@ def whois_query(domain: str, server: Optional[str] = None, timeout: int = 10, sh
             if not response.strip():
                 return {"domain": domain, "server": current,
                         "tried_servers": tried, "_error": "empty response"}
-            if _RATE_LIMIT_RE.search(response) and not limit_retried:
-                # 限速页:退避后同 server 重试一次(跨资产并发查询时常见)
-                limit_retried = True
-                time.sleep(2)
+            if _RATE_LIMIT_RE.search(response) and limit_retries < 2:
+                # 限速页:退避 2s/4s 同 server 重试(跨资产并发查询时常见)
+                limit_retries += 1
+                time.sleep(2.0 * limit_retries)
                 continue
             break
 
@@ -276,5 +297,6 @@ def whois_query(domain: str, server: Optional[str] = None, timeout: int = 10, sh
         current = referral
 
     merged["tried_servers"] = tried
+    merged["_rate_limited"] = bool(_RATE_LIMIT_RE.search(response)) and not _usable(merged)
     merged["raw"] = response[:2000]  # 截断
     return merged

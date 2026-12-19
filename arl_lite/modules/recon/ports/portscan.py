@@ -107,13 +107,22 @@ class PortscanModule(BaseModule):
         use_nmap = (prefer == "nmap") or (
             prefer == "auto" and await asyncio.to_thread(check_nmap))
 
-        for host in hosts:
-            results, err, etype = await scan(
-                host, ports=ports, prefer=prefer, timeout_per_port=timeout_per_port,
-                concurrency=concurrency, include_closed=True,
-            )
+        # 多 IP 域名逐个串行扫太慢(v0.7.13 实测:www.szlcsc.com 解析出
+        # 多个 IP,单资产 302s):同域名解析出的 IP 并发扫,上限 4——
+        # 每主机内部的端口并发不受影响,总 socket 压力仍由档位约束
+        host_sem = asyncio.Semaphore(4)
+
+        async def _scan_host(h: str):
+            async with host_sem:
+                return h, await scan(
+                    h, ports=ports, prefer=prefer, timeout_per_port=timeout_per_port,
+                    concurrency=concurrency, include_closed=True,
+                )
+
+        for h, (results, err, etype) in await asyncio.gather(
+                *[_scan_host(h) for h in hosts]):
             if err:
-                all_errors.append(f"{host}: {err}")
+                all_errors.append(f"{h}: {err}")
             all_results.extend(results)
 
         # 入库(ARL-04:unknown 是观测不是事实,只记观测日志不写 ports 表;

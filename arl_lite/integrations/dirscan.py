@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import secrets
 import ssl
 import time
@@ -27,6 +28,7 @@ log = logging.getLogger("arl_lite.integrations.dirscan")
 
 # 启发式:body 短(< 100 字符)且 status != 200 → 跳过
 # 启发式:404 模板(看 body hash 集中度)→ 标 interested=False
+# 启发式:catch-all 基线(随机不存在路径的响应指纹)→ 标 catch_all=True
 
 
 @dataclass
@@ -37,6 +39,7 @@ class PathResult:
     length: int
     title: str = ""
     body_hash: str = ""
+    body_norm_hash: str = ""
     interesting: bool = False
     error: str = ""
 
@@ -48,9 +51,20 @@ class PathResult:
             "length": self.length,
             "title": self.title,
             "body_hash": self.body_hash,
+            "body_norm_hash": self.body_norm_hash,
             "interesting": self.interesting,
             "error": self.error,
         }
+
+
+# WAF/模板页常见 nonce:时间戳/毫秒数(≥3 连续数字)、请求 ID/hex 令牌
+# (≥8 位十六进制)。归一化后同一模板页两次请求的 hash 得以对上
+# (v0.7.13 实测:阿里云 WAF 405 页含动态字段,裸 hash 匹配不上)
+_NONCE_RE = re.compile(rb"[0-9]{3,}|[0-9a-fA-F]{8,}")
+
+
+def _normalize_body(body: bytes) -> bytes:
+    return _NONCE_RE.sub(b"#", body)
 
 
 async def _probe(url: str, timeout: int) -> PathResult:
@@ -100,6 +114,7 @@ async def _probe(url: str, timeout: int) -> PathResult:
 
     body = result.get("body", b"")
     body_hash = hashlib.md5(body).hexdigest()[:16]
+    body_norm_hash = hashlib.md5(_normalize_body(body)).hexdigest()[:16]
     status = result["status"]
     length = result["length"]
     title = ""
@@ -119,7 +134,8 @@ async def _probe(url: str, timeout: int) -> PathResult:
 
     return PathResult(
         path=path, url=url, status=status, length=length,
-        title=title, body_hash=body_hash, interesting=interesting,
+        title=title, body_hash=body_hash, body_norm_hash=body_norm_hash,
+        interesting=interesting,
     )
 
 
@@ -131,12 +147,13 @@ def _is_interesting(status: int, path: str, length: int, body_hash: str) -> bool
     # 3xx 重定向
     if 300 <= status < 400:
         return True
-    # 401/403 算 interesting(可能存在但要认证)
+    # 401/403 算 interesting(可能存在但要认证;catch-all/模板由基线过滤)
     if status in (401, 403):
         return True
-    # 405 算(方法禁用但路径存在)
+    # 405 不算(v0.7.13 实测:阿里云 WAF 对任意路径统一回 405 页,
+    # GET 探测的 405 是方法级/WAF 噪声,不是路径存在证据)
     if status == 405:
-        return True
+        return False
     # 500 算(可能存在但 server error)
     if status in (500, 502, 503):
         return False  # 通常是 service 挂了
@@ -146,29 +163,37 @@ def _is_interesting(status: int, path: str, length: int, body_hash: str) -> bool
 def matches_baseline(result: dict, baselines: list[dict]) -> bool:
     """catch-all 判定(纯函数):结果与"随机不存在路径"的响应指纹一致 = 模板页。
 
-    两级匹配:
-    1. 精确:status + body hash 与任一基线完全一致(catch-all 固定模板页,
-       如 pay.szlcsc.com 所有路径统一返回同一份 69 字节 JSON);
-    2. 近似:两次基线互不相同(服务端每次动态生成内容,如内嵌随机 token)
-       时退化为 status + 长度近似(5% 或 ±16B)。只对同 status 生效,
-       动态 404 模板不会误杀真实的 200 页面。
+    三级匹配(v0.7.13 强化,实测 WAF 动态页曾漏过单级裸 hash):
+    1. 精确:status + 裸 body hash 与任一基线一致(catch-all 固定模板页);
+    2. 归一化精确:status + nonce 归一化 hash 一致 + 长度近似(±10%/32B)
+       (WAF 页内嵌时间戳/请求 ID,归一化后模板可对上);
+    3. 近似模板组:≥2 条同 status 基线互不相同时,该 status + 长度近似
+       即视为模板(服务端每次生成全新动态内容,hash 永不重复)。
     基线探测全失败时 baselines 为空 → 返回 False(fail open,保持旧行为)。
     """
     if not baselines:
         return False
     r_status = result.get("status")
     r_hash = result.get("body_hash") or ""
+    r_nhash = result.get("body_norm_hash") or ""
+    r_len = result.get("length", 0)
     for b in baselines:
         if b.get("status") == r_status and r_hash and r_hash == (b.get("body_hash") or ""):
             return True
-    if len(baselines) >= 2:
-        b0, b1 = baselines[0], baselines[1]
-        if (b0.get("status") == b1.get("status") == r_status
-                and r_hash
-                and (b0.get("body_hash") or "") != (b1.get("body_hash") or "")):
-            base_len = b0.get("length", 0)
-            r_len = result.get("length", 0)
-            if base_len > 0 and abs(r_len - base_len) <= max(16, int(base_len * 0.05)):
+    for b in baselines:
+        if (b.get("status") == r_status and r_nhash
+                and r_nhash == (b.get("body_norm_hash") or "")):
+            base_len = b.get("length", 0)
+            if base_len > 0 and abs(r_len - base_len) <= max(32, int(base_len * 0.10)):
+                return True
+    by_status: dict = {}
+    for b in baselines:
+        by_status.setdefault(b.get("status"), []).append(b)
+    for status, group in by_status.items():
+        if status == r_status and len(group) >= 2 and r_hash:
+            hashes = {g.get("body_hash") or "" for g in group}
+            base_len = group[0].get("length", 0)
+            if len(hashes) > 1 and base_len > 0 and abs(r_len - base_len) <= max(32, int(base_len * 0.10)):
                 return True
     return False
 
@@ -201,9 +226,10 @@ async def scan_paths(
             return await _probe(url, timeout)
 
     start = time.time()
-    # 基线探测与 wordlist 并发跑(2 个额外请求,不增加时延)
+    # 基线探测与 wordlist 并发跑(3 个额外请求,不增加时延;
+    # 3 条容忍单条失败/WAF 抖动,近似模板组判定需要 ≥2 条同 status)
     baseline_tasks = [probe_one(f"arl-baseline-{secrets.token_hex(8)}")
-                      for _ in range(2)]
+                      for _ in range(3)]
     tasks = baseline_tasks + [probe_one(p) for p in paths]
     raw_all = await asyncio.gather(*tasks, return_exceptions=True)
     raw_results = raw_all[len(baseline_tasks):]
@@ -221,7 +247,8 @@ async def scan_paths(
         if isinstance(r, Exception) or r.error or not r.status:
             continue
         baselines.append({"status": r.status, "length": r.length,
-                          "body_hash": r.body_hash})
+                          "body_hash": r.body_hash,
+                          "body_norm_hash": r.body_norm_hash})
 
     out = [r.to_dict() for r in results]
     # catch-all 标注(不过滤——过滤策略在模块层);基线不可用 = 全部 False

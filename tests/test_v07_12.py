@@ -132,6 +132,10 @@ def test_whois_referral_chain():
     print("\n[Test 2] whois referral 链 + 限速重试")
     import arl_lite.integrations.whois_lookup as W
 
+    # v0.7.13 起有全局节流(注册局限速对策);测试里关掉,细节由 v07_13 套件验
+    orig_interval = W._MIN_QUERY_INTERVAL
+    W._MIN_QUERY_INTERVAL = 0
+
     thick = ("Domain Name: example.top\nRegistrar: NICENIC INTERNATIONAL\n"
              "Creation Date: 2020-01-01T00:00:00Z\nRegistry Expiry Date: 2027-01-01\n"
              "Domain Status: serverTransferProhibited\nName Server: ns1.example.top\n")
@@ -188,6 +192,7 @@ def test_whois_referral_chain():
         r5 = W.whois_query("example.top", server="whois.nic.top")
     assert r5.get("tried_servers") == ["whois.nic.top"], r5  # 自引用不循环
     assert "_error" in W.whois_query("") and "_error" in W.whois_query(None)
+    W._MIN_QUERY_INTERVAL = orig_interval
     ok("自引用 referral 不循环;防御路径(_error)保持")
 
 

@@ -139,14 +139,23 @@ class DirscanModule(BaseModule):
                 confidence=80,
             )
 
-        # 把"有意思的"(非 404)记为 finding(同样只看有效行)
+        # 把"有意思的"记为 finding(同样只看有效行);标题按状态分档:
+        # 2xx/3xx 才叫 exposed,401/403 是"存在但受保护"(实测反馈:
+        # 统一叫 exposed 容易把 WAF 403 误读成暴露)
         for r in valid:
             if r.get("interesting"):
+                status = r.get("status")
+                if status in (401, 403):
+                    label = "Path protected"
+                elif 300 <= status < 400:
+                    label = "Path redirect"
+                else:
+                    label = "Path exposed"
                 self.storage.add_finding(
                     task_id=self.task_id,
                     target=r["url"],
                     finding_type="exposed_path",
-                    title=f"Path exposed: {r['path']}",
+                    title=f"{label}: {r['path']}",
                     description=f"HTTP {r['status']}, len={r.get('length', 0)}",
                     evidence=f"path={r['path']} status={r['status']} size={r.get('length', 0)}",
                     severity=self._severity_for(r),

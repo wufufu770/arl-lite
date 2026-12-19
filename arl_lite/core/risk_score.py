@@ -62,8 +62,14 @@ def compute_asset_risks(storage) -> list[AssetRisk]:
         # workspace 级聚合命中(identity=workspace / aggregate 伪目标):
         # 反映的是整个 workspace 的风险,不是单个资产——保留在
         # risk_summary 计数里,但不混进逐资产 top 榜(实测反馈:容易被
-        # 误读成一台叫 workspace@workspace 的"资产")
-        if r.get("target_type") == "aggregate" or target.startswith("workspace@"):
+        # 误读成一台叫 workspace@workspace 的"资产")。
+        # v0.7.13 防御:target_type == "workspace"(老版本写入口径)与
+        # 遗留 JSON-dict 串(target 以 "{" 开头)同样跳过——老版本行在
+        # 规则失败"旧风险保留"时会一直挂在 top 榜上
+        tt = r.get("target_type") or ""
+        if (tt in ("aggregate", "workspace")
+                or target.startswith("workspace@")
+                or target.lstrip().startswith("{")):
             continue
         entry = by_target[target]
         entry["target_type"] = r.get("target_type", "other")
@@ -107,11 +113,21 @@ def risk_summary(storage) -> dict:
         score = r.get("risk", 0) or 0
         level = _score_to_level(score)
         by_level[level] += 1
+    # unique_targets 不把聚合伪目标(workspace@workspace / 遗留 JSON 串)
+    # 当"资产"计数,与 top 榜同口径
+    def _is_pseudo(r: dict) -> bool:
+        tt = r.get("target_type") or ""
+        t = r.get("target", "")
+        return (tt in ("aggregate", "workspace")
+                or t.startswith("workspace@") or t.lstrip().startswith("{"))
+
     return {
         "total_correlations": len(rows),
         "by_level": by_level,
         "max_risk": max((r.get("risk", 0) or 0) for r in rows) if rows else 0,
-        "unique_targets": len(set(r.get("target", "") for r in rows if r.get("target"))),
+        "unique_targets": len(set(
+            r.get("target", "") for r in rows
+            if r.get("target") and not _is_pseudo(r))),
     }
 
 
