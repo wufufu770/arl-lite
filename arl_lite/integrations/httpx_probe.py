@@ -170,30 +170,43 @@ def _extract_tech(hint: dict) -> str:
     return ",".join(sorted(set(techs))) if techs else ""
 
 
-def _build_targets(host: str, ports: list[int], schemes: list[str]) -> list[tuple[str, str, int]]:
-    """生成 (url, host, port) 列表
+# 端口规范 scheme:443/8443 → https 先试,其余 → http 先试
+# (此前 5984 被映射成 https 优先,CouchDB 实际是纯 HTTP,一并修正)
+_HTTPS_PORTS = {443, 8443}
 
-    规则:只扫"看起来像 web" 的端口(80/443/8080/8443 等)
+
+def _port_scheme_chain(port: int, schemes: list[str]) -> list[str]:
+    """端口 → scheme 尝试顺序:规范 scheme 优先。
+
+    v0.7.12 实测:此前每端口同时发 http+https 两个请求,非 TLS 服务上的
+    https 探测必吃满超时(单资产最慢 81s,25 次超时大多是这种放大)。
+    现在规范 scheme 成功 = 每端口单请求;只有网络级失败才兜底另一 scheme。
+    """
+    allowed = [s for s in ("http", "https") if s in schemes]
+    preferred = "https" if port in _HTTPS_PORTS else "http"
+    if preferred not in allowed:
+        return allowed  # 调用方只要另一 scheme 时,按调用方语义
+    return [preferred] + [s for s in allowed if s != preferred]
+
+
+def _build_targets(host: str, ports: list[int], schemes: list[str]) -> list[tuple[str, int, list[str]]]:
+    """生成 (host, port, scheme 尝试链) 列表
+
+    规则:只扫"看起来像 web" 的端口(80/443/8080/8443 等);
+    每端口一条链,规范 scheme 在前。
     """
     web_ports = {80, 443, 8080, 8443, 8000, 8008, 8888, 9000, 9090, 7001, 5601, 9200, 9300, 5984}
     targets = []
+    seen: set[tuple[str, int]] = set()
     for p in ports:
         if p not in web_ports and p not in COMMON_PORTS:
             continue
-        # 推断 scheme
-        for scheme in schemes:
-            if scheme == "https" and p in (443, 8443, 5984):
-                targets.append((f"{scheme}://{host}:{p}", host, p))
-            elif scheme == "http" and p in (80, 8080, 8000, 8008, 8888, 9000, 9090, 7001, 5601, 9200, 9300):
-                targets.append((f"{scheme}://{host}:{p}", host, p))
-    # 去重
-    seen = set()
-    uniq = []
-    for t in targets:
-        if t[0] not in seen:
-            seen.add(t[0])
-            uniq.append(t)
-    return uniq
+        chain = _port_scheme_chain(p, schemes)
+        if not chain or (host, p) in seen:
+            continue
+        seen.add((host, p))
+        targets.append((host, p, chain))
+    return targets
 
 
 async def probe(
@@ -209,7 +222,8 @@ async def probe(
     Args:
         host: 目标 host(IP 或域名)
         ports: 已知开放端口列表(从 portscan 来的)
-        schemes: ["http", "https"] 默认两个都试
+        schemes: ["http", "https"] 默认两个都试(端口规范 scheme 优先,
+            网络级失败才兜底另一 scheme,见 _port_scheme_chain)
 
     Yields:
         {url, host, port, scheme, status, title, server, tech, content_length}
@@ -239,32 +253,37 @@ async def probe(
     # (生成器被取消/关闭时同样走这里,PR#10 的取消语义即由这条 finally 落地)。
     pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="httpx")
 
-    async def _one(url: str, h: str, p: int) -> dict | None:
-        r = await loop.run_in_executor(pool, _do_request, url, timeout)
-        if r.get("error") and not r.get("status"):
-            # 网络错(无响应):include_errors 时透传给调用方,
-            # 传输层观测不完整 ≠ 有效阴性,不静默丢弃(ARL-01)
-            if include_errors:
-                return {"url": url, "error": r["error"], "status": 0}
-            return None
-        # HTTP 错(4xx/5xx)也算"站点存活",保留
-        body = r.get("body", "")
-        return {
-            "url": url,
-            "tls_verified": r.get("tls_verified"),
-            "host": h,
-            "port": p,
-            "scheme": url.split("://")[0],
-            "status": r.get("status", 0),
-            "title": _extract_title(body) if body else "",
-            "server": r.get("server", ""),
-            "tech": _extract_tech(r),
-            "content_length": r.get("content_length", 0),
-            "content_type": r.get("content_type", ""),
-        }
+    async def _one_chain(h: str, p: int, chain: list[str]) -> dict | None:
+        last_err: dict | None = None
+        for scheme in chain:
+            url = f"{scheme}://{h}:{p}"
+            r = await loop.run_in_executor(pool, _do_request, url, timeout)
+            if r.get("error") and not r.get("status"):
+                # 网络错(无响应):换另一 scheme 兜底;两 scheme 全败才按
+                # include_errors 透传给调用方——传输层观测不完整 ≠ 有效
+                # 阴性,不静默丢弃(ARL-01)
+                last_err = {"url": url, "error": r["error"], "status": 0}
+                continue
+            # HTTP 错(4xx/5xx)也算"站点存活",保留
+            body = r.get("body", "")
+            return {
+                "url": url,
+                "tls_verified": r.get("tls_verified"),
+                "host": h,
+                "port": p,
+                "scheme": scheme,
+                "status": r.get("status", 0),
+                "title": _extract_title(body) if body else "",
+                "server": r.get("server", ""),
+                "tech": _extract_tech(r),
+                "content_length": r.get("content_length", 0),
+                "content_type": r.get("content_type", ""),
+            }
+        return last_err if include_errors else None
 
     try:
-        for aw in asyncio.as_completed([_one(url, h, p) for url, h, p in targets]):
+        for aw in asyncio.as_completed(
+                [_one_chain(h, p, chain) for h, p, chain in targets]):
             row = await aw
             if row is not None:
                 yield row

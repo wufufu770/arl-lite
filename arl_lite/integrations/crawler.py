@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
+import ssl
 import urllib.error
 import urllib.request
 from collections import deque
@@ -148,6 +149,7 @@ class CrawlResult:
     pages_fetched: int = 0
     pages_failed: int = 0
     robots_rules: int = 0  # 生效的 robots.txt Disallow 条数(0 = 无 robots/解析失败)
+    tls_insecure_pages: int = 0  # 自签证书降级抓取成功的页数(内容未验证信道)
 
     @property
     def ok(self) -> bool:
@@ -186,25 +188,49 @@ def _disallowed(path_qs: str, disallow: list[str]) -> bool:
 
 def _fetch_robots(base: str, timeout: int) -> list[str]:
     """取 robots.txt;404/网络失败 = 无规则(爬取继续,不因 robots 挂掉)"""
-    _, body, err = _fetch(f"{base}/robots.txt", timeout, 64 * 1024)
+    _, body, err, _ = _fetch(f"{base}/robots.txt", timeout, 64 * 1024)
     if err or not body:
         return []
     return _parse_robots(body.decode("utf-8", errors="ignore"))
 
 
-def _fetch(url: str, timeout: int, max_body: int) -> tuple[int, bytes, str]:
-    """抓一页。返回 (status, body, error)——HTTPError 也带回 status/body"""
+def _fetch(url: str, timeout: int, max_body: int) -> tuple[int, bytes, str, bool]:
+    """抓一页。返回 (status, body, error, tls_insecure)
+
+    HTTPError 也带回 status/body;自签/过期证书(CERTIFICATE_VERIFY_FAILED)
+    降级为不校验重试一次,tls_insecure=True 打标(v0.7.12 实测:全站自签的
+    资产此前直接整体爬不动,是仅有的 2 个 exit 1 之一)。
+    """
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(max_body), ""
+            return resp.status, resp.read(max_body), "", False
     except urllib.error.HTTPError as e:
         try:
-            return e.code, e.read(max_body), ""
+            return e.code, e.read(max_body), "", False
         except Exception:
-            return e.code, b"", ""
+            return e.code, b"", "", False
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        # urllib 把证书错误包进 URLError(reason),裸 SSLError 也要接
+        reason = getattr(e, "reason", e)
+        if not (isinstance(reason, ssl.SSLCertVerificationError)
+                or isinstance(e, ssl.SSLCertVerificationError)):
+            return 0, b"", f"{type(e).__name__}: {e}", False
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.status, resp.read(max_body), "", True
+        except urllib.error.HTTPError as e2:
+            try:
+                return e2.code, e2.read(max_body), "", True
+            except Exception:
+                return e2.code, b"", "", True
+        except Exception as e2:
+            return 0, b"", f"{type(e2).__name__}: {e2}", False
     except Exception as e:
-        return 0, b"", f"{type(e).__name__}: {e}"
+        return 0, b"", f"{type(e).__name__}: {e}", False
 
 
 def crawl(start_url: str, *, target_domain: str | None = None,
@@ -261,13 +287,15 @@ def crawl(start_url: str, *, target_domain: str | None = None,
                 lambda u: _fetch(u, timeout, max_body),
                 (u for u, _ in batch),
             ))
-            for (url, depth), (status, body, err) in zip(batch, fetches):
+            for (url, depth), (status, body, err, tls_insecure) in zip(batch, fetches):
                 if err:
                     res.pages_failed += 1
                     if len(res.errors) < 20:  # 错误留痕有顶,防刷屏
                         res.errors.append(f"{url}: {err}")
                     continue
                 res.pages_fetched += 1
+                if tls_insecure:
+                    res.tls_insecure_pages += 1
                 text = body.decode("utf-8", errors="ignore")
 
                 parser = _LinkParser(url)

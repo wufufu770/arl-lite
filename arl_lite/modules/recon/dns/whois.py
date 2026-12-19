@@ -61,10 +61,12 @@ class WhoisModule(BaseModule):
         server = result.get("server", "?")
         registrar = result.get("registrar", "?")
         # 限流页/空壳响应:解析结果全是占位符时如实报错,不产出脏 finding
+        # (v0.7.12 起 referral 链已跟进,这里只在整条链都无数据时触发)
         if (not registrar or registrar == "?") and not result.get("creation_date") and not result.get("expiration_date"):
+            tried = result.get("tried_servers") or [str(result.get("server"))]
             sr = self.make_source_result(
                 data=[], source=self.name, start_time=start,
-                error="no usable whois data (rate limit page or unsupported TLD?)",
+                error=f"no usable whois data (tried: {', '.join(tried)})",
                 error_type="parse",
             )
             return ModuleResult(
@@ -136,5 +138,6 @@ class WhoisModule(BaseModule):
                 "expiration_date": expiration,
                 "name_servers_count": len(nservers),
                 "status_count": len(statuses),
+                "whois_servers": result.get("tried_servers", []),
             }
         )

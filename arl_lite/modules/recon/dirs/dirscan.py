@@ -5,6 +5,8 @@
 设计:
 - 内置 80+ 路径 wordlist(常见后台/敏感文件/API/备份)
 - 启发式过滤:基于 status_code + content_length + body 特征
+- catch-all 基线过滤(v0.7.12):随机不存在路径的响应指纹命中 = 模板页噪声,
+  不入 sites/不出 finding(此前 catch-all 站点曾一次产出 237 条误报)
 - 并发:asyncio + semaphore
 - 3 态返回:ok / data / error
 - 无 pip 依赖,2G 内存友好
@@ -105,6 +107,16 @@ class DirscanModule(BaseModule):
         valid = [r for r in results
                  if r.get("status", 0) and not r.get("error") and r["status"] != 404]
 
+        # catch-all 过滤(v0.7.12):与随机不存在路径同指纹(status+body hash)
+        # 的响应 = 统一模板页,不是真实暴露。实测 catch-all 站点曾凭
+        # "非 404 即 interesting" 一次产出 237 条 exposed_path 误报(41 high)。
+        # 基线探测失败时 integration 全标 False(fail open = 旧行为)。
+        catch_all_rows = [r for r in valid if r.get("catch_all")]
+        valid = [r for r in valid if not r.get("catch_all")]
+        if catch_all_rows:
+            log.info(f"dirscan {target}: filtered {len(catch_all_rows)} "
+                     f"catch-all template responses (baseline match)")
+
         # 端口从 target 实际取,别硬编码 80/443(自定义端口会记错)
         from urllib.parse import urlparse
         parsed = urlparse(target if "//" in target else f"http://{target}")
@@ -155,6 +167,7 @@ class DirscanModule(BaseModule):
             metadata={
                 "scanned_paths": len(paths),
                 "interesting": sum(1 for r in valid if r.get("interesting")),
+                "catch_all_filtered": len(catch_all_rows),
             }
         )
 

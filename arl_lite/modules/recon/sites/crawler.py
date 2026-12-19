@@ -110,6 +110,7 @@ class CrawlerModule(BaseModule):
             metadata={
                 "pages_fetched": res.pages_fetched,
                 "pages_failed": res.pages_failed,
+                "tls_insecure_pages": res.tls_insecure_pages,
                 "subdomains": res.subdomains,
                 "js_paths": res.js_paths,
                 "login_pages": res.login_pages,

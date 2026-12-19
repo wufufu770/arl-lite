@@ -2,7 +2,7 @@
 
 > **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Version](https://img.shields.io/badge/version-0.7.11-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.12-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
@@ -37,7 +37,7 @@ ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察�
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.11)
+## 架构 (v0.7.12)
 
 ```
 arl-lite (Litehouse 轻灯塔)
@@ -395,6 +395,36 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.12:实测优化(6 项,单资产级实测反馈)
+
+148 次运行零崩溃(RSS ~115MB / DB 9.8MB)后的第一轮纯优化,全部对齐实测数据:
+
+- **P1 dirscan exposed_path 误报(237 条/41 high)→ catch-all 基线过滤**:
+  扫描前并发探测 2 个随机不存在路径,响应指纹(status + body hash)与基线
+  一致 = 统一模板页,不入 sites/不出 exposed_path finding(基线探测失败
+  fail open 保持旧行为;动态模板退化为同 status + 长度近似匹配,不误杀
+  其它 status)。实测 pay.szlcsc.com(全路径统一 69B JSON)与
+  www.jlcgroup.cn(全路径同一 200/23682B)这类 catch-all 全部静默
+- **whois 40× "no usable whois data" → referral 链跟进**:TLD 不在表里
+  落到 IANA 时跟 `refer:`/`Whois Server:` 指针(IANA → 注册局 → 注册商,
+  最深 3 跳),新跳字段优先、旧跳 NS/status 补缺;限速页退避 2s 同 server
+  重试一次;错误信息带 tried 链路
+- **httpx_probe 超时放大(单资产 81s)→ 规范 scheme 优先**:443/8443
+  https 先试、其余端口 http 先试(5984 修正为 http,CouchDB 纯 HTTP),
+  规范 scheme 命中 = 每端口单请求,只有网络级失败才兜底另一 scheme
+  (旧版每端口 http+https 双发,非 TLS 服务上的 https 探测必吃满超时)
+- **crt.sh 404/502(17 次)→ 退避重试**:404/429/5xx/超时按 1.5s/3s
+  重试最多 2 次,非瞬态(403 等)与重试耗尽后的错误类型语义不变
+- **自签 TLS 资产(exit 1)→ 降级抓取**:exposure/crawler 撞
+  CERTIFICATE_VERIFY_FAILED 时降级为不校验重试一次并如实打标
+  (exposure 命中带 `tls_verified=False` 且置信度 -20,crawler 计
+  `tls_insecure_pages`;www.jlcsmt.com 这类全站自签资产从整体失败变为可测)
+- **portscan filtered/unknown 记为源错误 → 只记观测**:unknown 仍写
+  asset_observations(ARL-04 语义不变),不再进 errors 列表(观测 ≠ 错误)
+
+回归:tests/test_v07_12.py(20 checks,全离线:本地 catch-all 服务器、
+自签 TLS 服务器、monkeypatch)。
+
 ## v0.7.11:实测回归修复(13 项,容器实测反馈)
 
 - **P1 MCP run_correlate 崩溃**:hits 非空时撞已删的 `target_type` 字段 →
@@ -469,10 +499,11 @@ test_arl_02.py          取消/并发契约                  ★ v0.7.10
 test_arl_03.py          watch 配置持久化               ★ v0.7.10
 test_arl_04.py          逐轮观测日志/watch 归因        ★ v0.7.10
 test_arl_05.py          关联身份/生命周期/迁移         ★ v0.7.10
+test_v07_12.py          catch-all 基线/whois 链/scheme/TLS 降级 ★ v0.7.12
 test_edge.py            边界
 test_concurrency.py     并发 + 隔离
 
-17 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
+18 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
 ```
 
 ## Roadmap (2026-09 调研结论)

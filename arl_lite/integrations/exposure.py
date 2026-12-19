@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+import ssl
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -133,18 +134,49 @@ EXPOSURE_CHECKS: list[ExposureCheck] = [
 # 抓取 + 探测
 # =========================
 
-def _fetch_raw(url: str, timeout: float) -> tuple[int, bytes, dict, str]:
+def _fetch_raw(url: str, timeout: float) -> tuple[int, bytes, dict, str, bool | None]:
+    """抓取一个响应;自签/过期证书降级为不校验重试一次。
+
+    v0.7.12 实测:www.jlcsmt.com 全站自签,exposure 曾整体失败
+    (CERTIFICATE_VERIFY_FAILED,exit 1 之一)。降级时 tls_verified=False,
+    调用方据此降低置信度——内容是真响应,但信道未验证,不声称为已验证。
+    返回 (status, body, headers, err, tls_verified):
+    True=证书校验通过,False=降级不校验,None=非 https/不适用。
+    """
     req = urllib.request.Request(url, headers={"User-Agent": UA})
+
+    def _read(resp) -> tuple[int, bytes, dict]:
+        return resp.status, resp.read(256 * 1024), dict(resp.headers.items())
+
+    def _read_err(e) -> tuple[int, bytes, dict]:
+        try:
+            return e.code, e.read(256 * 1024), dict(e.headers.items() if e.headers else {})
+        except Exception:
+            return e.code, b"", {}
+
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(256 * 1024), dict(resp.headers.items()), ""
+            return (*_read(resp), "", True)
     except urllib.error.HTTPError as e:
+        return (*_read_err(e), "", None)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        # urllib 把证书错误包进 URLError(reason),裸 SSLError 也要接
+        reason = getattr(e, "reason", e)
+        if not (isinstance(reason, ssl.SSLCertVerificationError)
+                or isinstance(e, ssl.SSLCertVerificationError)):
+            return 0, b"", {}, f"{type(e).__name__}: {e}", None
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
         try:
-            return e.code, e.read(256 * 1024), dict(e.headers.items() if e.headers else {}), ""
-        except Exception:
-            return e.code, b"", {}, ""
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return (*_read(resp), "", False)
+        except urllib.error.HTTPError as e2:
+            return (*_read_err(e2), "", False)
+        except Exception as e2:
+            return 0, b"", {}, f"{type(e2).__name__}: {e2}", None
     except Exception as e:
-        return 0, b"", {}, f"{type(e).__name__}: {e}"
+        return 0, b"", {}, f"{type(e).__name__}: {e}", None
 
 
 def probe_exposure(base_url: str, *, timeout: float = 8.0,
@@ -162,7 +194,9 @@ def probe_exposure(base_url: str, *, timeout: float = 8.0,
 
     def _one(check: ExposureCheck) -> tuple[ExposureCheck, dict | None, str]:
         url = f"{base}{check.path}"
-        status, body, headers, err = do_fetch(url, timeout)
+        status, body, headers, err, *rest = do_fetch(url, timeout)
+        # 注入的测试 fetch 可能仍是旧 4 元组签名 → tls_verified 缺省 None
+        tls_ok = rest[0] if rest else None
         if err:
             return check, None, f"{check.path}: {err}"
         if check.verify(status, body, headers or {}):
@@ -170,7 +204,8 @@ def probe_exposure(base_url: str, *, timeout: float = 8.0,
             return check, {
                 "url": url, "path": check.path, "title": check.title,
                 "severity": check.severity, "confidence": check.confidence,
-                "status": status, "evidence": snippet.strip(),
+                "status": status, "tls_verified": tls_ok,
+                "evidence": snippet.strip(),
             }, ""
         return check, None, ""
 

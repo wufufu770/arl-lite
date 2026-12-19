@@ -29,6 +29,16 @@ log = logging.getLogger("arl_lite.integrations.crtsh")
 CRTSH_URL = "https://crt.sh/"
 DEFAULT_TIMEOUT = 60
 
+# 瞬态错误退避重试(v0.7.12 实测:单轮 17 次 404/502,crt.sh 负载波动大,
+# 同一查询几秒后重试通常即成功);重试耗尽后按原错误类型抛出,语义不变
+CRTSH_RETRIES = 2
+_RETRY_BACKOFF = (1.5, 3.0)
+_RETRYABLE_STATUS = {404, 429, 500, 502, 503, 504}
+
+
+def _backoff(attempt: int) -> float:
+    return _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
+
 
 async def query_crtsh(domain: str, timeout: int = DEFAULT_TIMEOUT) -> AsyncIterator[str]:
     """异步查询 crt.sh 证书透明度日志
@@ -47,12 +57,26 @@ async def query_crtsh(domain: str, timeout: int = DEFAULT_TIMEOUT) -> AsyncItera
         return urllib.request.urlopen(req, timeout=timeout)
 
     loop = asyncio.get_running_loop()
-    try:
-        resp = await loop.run_in_executor(None, _do_request)
-    except urllib.error.URLError as e:
-        if "timeout" in str(e).lower() or "timed out" in str(e).lower():
-            raise TimeoutError(f"crt.sh timeout after {timeout}s")
-        raise
+    resp = None
+    for attempt in range(CRTSH_RETRIES + 1):
+        try:
+            resp = await loop.run_in_executor(None, _do_request)
+            break
+        except urllib.error.HTTPError as e:
+            # HTTPError 是 URLError 子类,必须先接:只对瞬态状态码重试
+            if e.code in _RETRYABLE_STATUS and attempt < CRTSH_RETRIES:
+                await asyncio.sleep(_backoff(attempt))
+                continue
+            raise
+        except urllib.error.URLError as e:
+            is_timeout = "timeout" in str(e).lower() or "timed out" in str(e).lower()
+            if is_timeout and attempt < CRTSH_RETRIES:
+                await asyncio.sleep(_backoff(attempt))
+                continue
+            if is_timeout:
+                raise TimeoutError(f"crt.sh timeout after {timeout}s") from e
+            raise
+    assert resp is not None  # 循环要么 break 要么 raise,走不到这里
 
     try:
         data = await loop.run_in_executor(None, resp.read)

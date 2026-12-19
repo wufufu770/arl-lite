@@ -116,12 +116,13 @@ class PortscanModule(BaseModule):
                 all_errors.append(f"{host}: {err}")
             all_results.extend(results)
 
-        # 入库(ARL-04:unknown 是观测不是事实,只记观测日志不写 ports 表)
+        # 入库(ARL-04:unknown 是观测不是事实,只记观测日志不写 ports 表;
+        # v0.7.12:unknown 也不再进 errors——filtered/unknown 是正常观测,
+        # 记成源错误纯属噪声,实测单轮 6 条全是这类)
         for r in all_results:
             if r["state"] == "unknown":
                 self.storage.record_port_unknown(self.task_id, r["host"], r["port"],
                                                  self.name, r.get("reason", "filtered/unknown"))
-                all_errors.append(f'{r["host"]}:{r["port"]}: {r.get("reason", "filtered/unknown")}')
                 continue
             self.storage.add_port(
                 task_id=self.task_id,

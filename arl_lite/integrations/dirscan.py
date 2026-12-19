@@ -5,13 +5,16 @@
 设计:
 - 并发 asyncio.Semaphore 控制
 - 启发式过滤:status_code + content_length + body fingerprint
-- 自动跳过明显 404(基于 length histogram — 同一站点多次相同 length 视为 404 模板)
+- catch-all 基线:先探测 2 个随机不存在路径,响应指纹(status + body hash)
+  与基线一致的路径 = 模板页噪声(v0.7.12:实测 catch-all 站点曾凭
+  "非 404 即 interesting" 一次产出 237 条 exposed_path 误报)
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import logging
+import secrets
 import ssl
 import time
 import urllib.error
@@ -140,6 +143,36 @@ def _is_interesting(status: int, path: str, length: int, body_hash: str) -> bool
     return False
 
 
+def matches_baseline(result: dict, baselines: list[dict]) -> bool:
+    """catch-all 判定(纯函数):结果与"随机不存在路径"的响应指纹一致 = 模板页。
+
+    两级匹配:
+    1. 精确:status + body hash 与任一基线完全一致(catch-all 固定模板页,
+       如 pay.szlcsc.com 所有路径统一返回同一份 69 字节 JSON);
+    2. 近似:两次基线互不相同(服务端每次动态生成内容,如内嵌随机 token)
+       时退化为 status + 长度近似(5% 或 ±16B)。只对同 status 生效,
+       动态 404 模板不会误杀真实的 200 页面。
+    基线探测全失败时 baselines 为空 → 返回 False(fail open,保持旧行为)。
+    """
+    if not baselines:
+        return False
+    r_status = result.get("status")
+    r_hash = result.get("body_hash") or ""
+    for b in baselines:
+        if b.get("status") == r_status and r_hash and r_hash == (b.get("body_hash") or ""):
+            return True
+    if len(baselines) >= 2:
+        b0, b1 = baselines[0], baselines[1]
+        if (b0.get("status") == b1.get("status") == r_status
+                and r_hash
+                and (b0.get("body_hash") or "") != (b1.get("body_hash") or "")):
+            base_len = b0.get("length", 0)
+            r_len = result.get("length", 0)
+            if base_len > 0 and abs(r_len - base_len) <= max(16, int(base_len * 0.05)):
+                return True
+    return False
+
+
 async def scan_paths(
     base_url: str,
     paths: Iterable[str],
@@ -168,8 +201,12 @@ async def scan_paths(
             return await _probe(url, timeout)
 
     start = time.time()
-    tasks = [probe_one(p) for p in paths]
-    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+    # 基线探测与 wordlist 并发跑(2 个额外请求,不增加时延)
+    baseline_tasks = [probe_one(f"arl-baseline-{secrets.token_hex(8)}")
+                      for _ in range(2)]
+    tasks = baseline_tasks + [probe_one(p) for p in paths]
+    raw_all = await asyncio.gather(*tasks, return_exceptions=True)
+    raw_results = raw_all[len(baseline_tasks):]
 
     results: list[PathResult] = []
     for p, r in zip(paths, raw_results):
@@ -179,6 +216,20 @@ async def scan_paths(
         else:
             results.append(r)
 
+    baselines: list[dict] = []
+    for r in raw_all[:len(baseline_tasks)]:
+        if isinstance(r, Exception) or r.error or not r.status:
+            continue
+        baselines.append({"status": r.status, "length": r.length,
+                          "body_hash": r.body_hash})
+
+    out = [r.to_dict() for r in results]
+    # catch-all 标注(不过滤——过滤策略在模块层);基线不可用 = 全部 False
+    for d in out:
+        d["catch_all"] = matches_baseline(d, baselines)
+
     elapsed = time.time() - start
-    log.debug(f"dirscan: {len(paths)} paths in {elapsed:.1f}s, {sum(1 for r in results if r.interesting)} interesting")
-    return [r.to_dict() for r in results]
+    log.debug(f"dirscan: {len(paths)} paths in {elapsed:.1f}s, "
+              f"{sum(1 for r in results if r.interesting)} interesting, "
+              f"{sum(1 for d in out if d['catch_all'])} catch-all")
+    return out

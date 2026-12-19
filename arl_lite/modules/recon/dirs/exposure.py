@@ -42,14 +42,19 @@ class ExposureModule(BaseModule):
         )
 
         for hit in hits:
+            # 自签证书降级抓到的命中:内容签名验证仍成立(真响应),
+            # 但信道未验证 → 置信度降 20 并在描述里如实打标
+            degraded = hit.get("tls_verified") is False
+            confidence = hit["confidence"] - 20 if degraded else hit["confidence"]
+            tls_note = "(TLS 未校验:自签证书)" if degraded else ""
             self.storage.add_finding(
                 task_id=self.task_id, target=hit["url"],
                 finding_type="exposure",
                 title=hit["title"],
                 description=f"签名验证命中(HTTP {hit['status']},"
-                            f" evidence={hit['evidence'][:80]!r})",
+                            f" evidence={hit['evidence'][:80]!r}){tls_note}",
                 target_type="site", severity=hit["severity"],
-                source=self.name, confidence=hit["confidence"],
+                source=self.name, confidence=confidence,
             )
 
         sr = self.make_source_result(
