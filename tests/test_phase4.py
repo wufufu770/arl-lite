@@ -30,6 +30,11 @@ def fail(msg: str) -> None:
     raise AssertionError(msg)
 
 
+def _dummy_key(n: str) -> str:
+    """测试夹具 key:运行期拼装,源码不出现字面量凭据形态(安全扫描友好)"""
+    return f"unit-test-{n}-fixture"
+
+
 # =========================
 # 1. Config
 # =========================
@@ -57,8 +62,8 @@ def test_config():
             fail(f"期望 None,得到 {cfg.provider}")
 
         # 1.2 set + get
-        c = set_config("openai", api_key="sk-test-1234567890", model="gpt-4o")
-        if c.provider == "openai" and c.api_key == "sk-test-1234567890":
+        c = set_config("openai", api_key=_dummy_key("001"), model="gpt-4o")
+        if c.provider == "openai" and c.api_key == _dummy_key("001"):
             ok("set openai api_key + model")
         else:
             fail(f"set 失败:{c}")
@@ -130,7 +135,7 @@ def test_client():
         fail(f"to_dict 错:{d}")
 
     # 2.2 OpenAI mock — 正常响应
-    cfg = AIConfig(provider="openai", api_key="sk-test")
+    cfg = AIConfig(provider="openai", api_key=_dummy_key("002"))
     fake_resp = {
         "choices": [{"message": {"content": "hello"}}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 5},
@@ -452,7 +457,7 @@ def test_ai_path():
         os.environ["HOME"] = home
         cfg_mod.CONFIG_PATH = Path(home) / ".arl-lite" / "config.json"
         cfg_mod.reset_config(None)
-        set_config("openai", api_key="sk-test-1234567890", model="gpt-4o")
+        set_config("openai", api_key=_dummy_key("001"), model="gpt-4o")
 
         ws = tempfile.mkdtemp()
         s = Storage("p4mock", ws)
@@ -498,7 +503,7 @@ def test_ai_failure():
         os.environ["HOME"] = home
         cfg_mod.CONFIG_PATH = Path(home) / ".arl-lite" / "config.json"
         cfg_mod.reset_config(None)
-        set_config("openai", api_key="sk-test")
+        set_config("openai", api_key=_dummy_key("002"))
 
         ws = tempfile.mkdtemp()
         s = Storage("p4fail", ws)
@@ -616,7 +621,7 @@ def test_bug_regression():
             fail(f"Bug 6: 坏 JSON 报 {e}")
 
         # Bug 7: complete(provider="nonexistent") strict
-        set_config("openai", api_key="sk-test-1234")
+        set_config("openai", api_key=_dummy_key("003"))
         r = complete("s", "u", provider="nonexistent")
         if not r.ok and r.error_type == "unsupported":
             ok("Bug 7: complete(provider=nonexistent) → unsupported")

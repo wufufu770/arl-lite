@@ -1,9 +1,10 @@
 """arl_lite.integrations.otx
 
-AlienVault OTX 被动子域枚举(免费,无需 token)。
+AlienVault OTX 被动子域枚举。
 - API:https://otx.alienvault.com/api/v1/indicator/domain/{domain}/passive_dns
 - 返回:JSON,字段 `hostname` 即子域
-- 限制:无明确速率限制,稳定
+- 鉴权:匿名请求实测也会被拒(403,反爬/区域策略)——设 OTX_API_KEY
+  环境变量则带上 X-OTX-API-KEY(凭据只从环境变量读,不落盘)
 
 纪律:
 - 翻页:pagination
@@ -14,6 +15,7 @@ from __future__ import annotations
 from . import valid_hostname
 
 import json
+import os
 import urllib.request
 import urllib.error
 import asyncio
@@ -37,10 +39,11 @@ async def query_otx(domain: str, timeout: int = DEFAULT_TIMEOUT, max_pages: int 
         url = OTX_URL.format(domain=domain) + (f"?page={page}" if page > 0 else "")
 
         def _do_request():
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "arl-lite/0.2"},
-            )
+            headers = {"User-Agent": "arl-lite/0.2"}
+            api_key = os.environ.get("OTX_API_KEY", "").strip()
+            if api_key:
+                headers["X-OTX-API-KEY"] = api_key
+            req = urllib.request.Request(url, headers=headers)
             return urllib.request.urlopen(req, timeout=timeout)
 
         try:

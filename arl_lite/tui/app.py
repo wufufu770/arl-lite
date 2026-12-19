@@ -22,6 +22,7 @@ import os
 import shutil
 import sys
 import unicodedata
+from pathlib import Path
 from typing import Callable
 
 try:  # termios/tty 仅 Unix;Windows 上 import arl_lite.tui 不再直接炸
@@ -253,13 +254,16 @@ class MainScreen:
             ("📡 监控列表", self.view_monitors),
             ("➕ 添加监控", self.add_monitor),
             ("🔄 跑关联分析", self.run_correlations),
+            ("🩺 数据源健康度", self.view_source_health),
             ("🛠  工具检查", self.check_tools),
             ("📦 导出现状(全部资产)", self.export_all),
+            ("📄 生成 HTML 报告", self.export_html_report),
         ]
 
     def render(self) -> None:
         clear_screen()
-        header(f"arl-lite v{__version__}  资产侦察控制台")
+        from ..brand import NAME, NAME_ZH
+        header(f"{NAME} {NAME_ZH} v{__version__}  资产侦察控制台")
         info(f"workspace: {colorize(self.storage.workspace, 'cyan')}")
         info(f"db: {self.storage.db_path}")
         print()
@@ -365,6 +369,40 @@ class MainScreen:
         self._paginated_table("关联分析(风险)", "correlations",
                               ["rule_name", "target", "risk", "headline"])
 
+    def view_source_health(self) -> None:
+        """数据源健康度:聚合 source_status(与 HTML 报告同口径)"""
+        clear_screen()
+        header("数据源健康度(3 态纪律的可视面)")
+        rows = self.storage.query("source_status", limit=10000)
+        agg: dict[str, dict] = {}
+        for r in rows:
+            name = str(r.get("source_name") or "?")
+            a = agg.setdefault(name, {"calls": 0, "ok": 0, "found": 0,
+                                      "duration": 0.0, "last_error": None})
+            a["calls"] += 1
+            if r.get("ok"):
+                a["ok"] += 1
+            else:
+                a["last_error"] = (f"[{r.get('error_type') or '?'}] "
+                                   f"{(r.get('error_message') or '')[:80]}")
+            a["found"] += int(r.get("found_count") or 0)
+            a["duration"] += float(r.get("duration_seconds") or 0.0)
+        if not agg:
+            info("暂无数据源调用记录(先跑一次 run)")
+            read_line("按回车返回...")
+            return
+        print(colorize(f"  {'数据源':<16}{'调用':>6}{'成功':>6}{'成功率':>8}"
+                       f"{'产出':>8}{'耗时':>10}  末次错误", "cyan"))
+        for name in sorted(agg, key=lambda n: (agg[n]["calls"] - agg[n]["ok"], n)):
+            a = agg[name]
+            rate = a["ok"] * 100.0 / a["calls"]
+            mark = "✓" if rate >= 90 else "!" if rate >= 60 else "✗"
+            print(f"  {mark} {name:<14}{a['calls']:>6}{a['ok']:>6}"
+                  f"{rate:>7.0f}%{a['found']:>8}{a['duration']:>9.1f}s  "
+                  f"{a['last_error'] or '-'}")
+        print()
+        info(f"共 {len(agg)} 个数据源;低成功率源检查 token/网络后再跑")
+        read_line("按回车返回...")
     def view_tasks(self) -> None:
         self._paginated_table("任务历史", "tasks", ["name", "status", "sources_ok", "sources_failed", "started_at"])
 
@@ -440,13 +478,37 @@ class MainScreen:
             "findings": self.storage.query("findings", limit=10000),
             "correlations": self.storage.query("correlations", limit=10000),
         }
-        path = f"arl-lite-{self.storage.workspace}-export.json"
+        # 导出到 ~/.arl-lite(容器 CWD 随 --rm 销毁,家目录挂卷/可拷出)
+        export_dir = Path.home() / ".arl-lite"
+        try:
+            export_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            export_dir = Path.cwd()
+        path = export_dir / f"arl-lite-{self.storage.workspace}-export.json"
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2, default=str)
             success(f"已导出: {path}")
         except OSError as e:
             error(f"导出失败: {e}")
+        read_line("按回车返回...")
+
+    def export_html_report(self) -> None:
+        clear_screen()
+        header("生成 HTML 报告(单文件,含风险/关联/数据源健康度)")
+        from ..cli_report_html import write_html_report
+        # 同 JSON 导出:写 ~/.arl-lite,容器 CWD 随 --rm 消失
+        export_dir = Path.home() / ".arl-lite"
+        try:
+            export_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            export_dir = Path.cwd()
+        path = export_dir / f"arl-lite-{self.storage.workspace}-report.html"
+        try:
+            out = write_html_report(self.storage, self.storage.workspace, path)
+            success(f"已生成: {out} ({out.stat().st_size} bytes)")
+        except OSError as e:
+            error(f"生成失败: {e}")
         read_line("按回车返回...")
 
 

@@ -10,13 +10,16 @@ Nuclei 集成 — 调外部 nuclei binary(如果装了),否则 fallback 到模�
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
 import time
 
 from ....core.base_module import BaseModule, ModuleResult
-from ....integrations.nuclei import run_nuclei, BUILTIN_TEMPLATES, scan_with_templates
+from ....integrations.nuclei import (
+    run_nuclei_async, BUILTIN_TEMPLATES, scan_with_templates_async,
+)
 
 log = logging.getLogger("arl_lite.modules.nuclei")
 
@@ -41,64 +44,54 @@ class NucleiModule(BaseModule):
         tags = kwargs.get("tags", "")
         templates = kwargs.get("templates", "")  # custom templates dir
 
-        # 1. 优先真实 nuclei
-        if shutil.which("nuclei"):
-            try:
-                # fallback 只对 run_nuclei 本身失败触发;一行坏 JSON 不应该
-                # 引发对目标的二次扫描(旧版把入库循环也包进 try,
-                # matched_at:null 就切换到内建模板重扫,产出混杂结果)
-                results = [
-                    r for r in run_nuclei(
-                        target, timeout=timeout, severity=severity,
-                        tags=tags, templates=templates,
-                    )
-                    if isinstance(r, dict) and isinstance(r.get("matched_at"), str)
-                ]
-            except Exception as e:
-                log.warning(f"nuclei binary failed, falling back to builtin: {e}")
-            else:
-                for r in results:
-                    self.storage.add_finding(
-                        task_id=self.task_id,
-                        target=r.get("matched_at", target),
-                        finding_type="nuclei_poc",
-                        title=f"[{r.get('severity', 'info')}] {r.get('name', r.get('template-id', '?'))}",
-                        description=r.get("description", ""),
-                        evidence=json.dumps(r, ensure_ascii=False)[:500],
-                        severity=r.get("severity", "info") if isinstance(r.get("severity"), str) and r.get("severity") in ("info", "low", "medium", "high", "critical") else "info",
-                        cve=r.get("classification", {}).get("cve-id") if isinstance(r.get("classification"), dict) else None,
-                        source="nuclei",
-                    )
-                sr = self.make_source_result(
-                    data=results, source="nuclei", start_time=start,
-                )
-                return ModuleResult(
-                    success=sr.ok, target=target, found=len(results),
-                    duration_seconds=time.time() - start,
-                    sources=[sr], errors=[],
-                    metadata={"engine": "nuclei", "matched": len(results)},
-                )
-
-        # 2. fallback:内建模板
-        log.info(f"using built-in templates fallback for {target}")
-        results = scan_with_templates(target, BUILTIN_TEMPLATES)
-        for r in results:
+        # 1. 有二进制走 nuclei,失败如实上报(ARL-01):不降级、不发起第二种
+        #    测量——timeout/进程错/坏行都保留在 ScanResult.error,"真实零命中"
+        #    仍算成功,故障不再伪装成空源成功
+        # 2. 没有二进制才用内建模板,SourceResult.source 打 nuclei-fallback 标
+        #    (subprocess 都走线程池包装,不阻塞事件循环;should_stop 穿透到
+        #     run_process_sync/模板循环,取消即杀子进程/停发请求)
+        binary = bool(shutil.which("nuclei"))
+        outcome = (
+            await run_nuclei_async(target, timeout=timeout, severity=severity,
+                                   tags=tags, templates=templates,
+                                   should_stop=self.should_stop)
+            if binary else
+            await scan_with_templates_async(target, BUILTIN_TEMPLATES,
+                                            should_stop=self.should_stop)
+        )
+        source = "nuclei" if binary else "nuclei-fallback"
+        for r in outcome.data:
+            classification = r.get("classification")
+            cve = classification.get("cve-id") if isinstance(classification, dict) else None
+            if isinstance(cve, list):
+                cve = ",".join(str(v) for v in cve)
+            # evidence 只留诊断字段:nuclei v3 JSONL 的 template 字段是
+            # 整份模板 YAML(含 base64 payload),全量 dump 再截 500 字符
+            # 出来全是碎片(实测反馈);模板本体用 template-id 引用即可
+            evidence_src = {k: v for k, v in r.items()
+                            if k not in ("template", "template-url")}
             self.storage.add_finding(
                 task_id=self.task_id,
                 target=r.get("matched_at", target),
-                finding_type="builtin_poc",
+                finding_type="nuclei_poc" if binary else "builtin_poc",
                 title=f"[{r.get('severity', 'info')}] {r.get('name', '?')}",
                 description=r.get("description", ""),
-                evidence=json.dumps(r, ensure_ascii=False)[:500],
-                severity=r.get("severity", "info"),
-                source="builtin",
+                evidence=json.dumps(evidence_src, ensure_ascii=False, default=str)[:2000],
+                severity=(r.get("severity", "info")
+                          if isinstance(r.get("severity"), str)
+                          and r.get("severity") in ("info", "low", "medium", "high", "critical")
+                          else "info"),
+                cve=cve,
+                source="nuclei" if binary else "builtin",
             )
         sr = self.make_source_result(
-            data=results, source="nuclei-fallback", start_time=start,
+            data=outcome.data, source=source, start_time=start,
+            error=outcome.error, error_type=outcome.error_type,
         )
         return ModuleResult(
-            success=sr.ok, target=target, found=len(results),
+            success=sr.ok, target=target, found=len(outcome.data),
             duration_seconds=time.time() - start,
-            sources=[sr], errors=[],
-            metadata={"engine": "builtin", "matched": len(results)},
+            sources=[sr], errors=[outcome.error] if outcome.error else [],
+            metadata={"engine": "nuclei" if binary else "builtin",
+                      "attempted": outcome.attempted, "completed": outcome.completed},
         )

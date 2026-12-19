@@ -42,17 +42,36 @@ def _fingerprint_dir() -> Path:
     return Path("arl_lite/fingerprints")
 
 
+# 模块级加载缓存:(文件签名, 指纹列表)。FingerprintModule 每个任务实例化
+# 一次,每次都重新解析 2015 条 JSON;watch 模式反复扫描时纯浪费。
+# 签名含 mtime/size:指纹文件被替换时自动重载(测试写新文件也生效)。
+_FP_CACHE: dict[str, tuple[tuple, list[dict]]] = {}
+
+
 def load_all_fingerprints() -> list[dict]:
     """加载指纹目录下全部 *.json(内置 + ARL 库),按 name 去重(先加载的优先)"""
+    d = _fingerprint_dir()
+    sig = []
+    for f in sorted(d.glob("*.json")):
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        sig.append((f.name, st.st_mtime_ns, st.st_size))
+    sig = tuple(sig)
+    cached = _FP_CACHE.get(str(d))
+    if cached is not None and cached[0] == sig:
+        return cached[1]
     seen: set[str] = set()
     all_fps: list[dict] = []
-    for f in sorted(_fingerprint_dir().glob("*.json")):
+    for f in sorted(d.glob("*.json")):
         for fp in load_fingerprints(f):
             key = str(fp.get("name", "")).strip().lower()
             if not key or key in seen:
                 continue
             seen.add(key)
             all_fps.append(fp)
+    _FP_CACHE[str(d)] = (sig, all_fps)
     return all_fps
 
 
@@ -74,6 +93,10 @@ class FingerprintModule(BaseModule):
     async def run(self, target: str, **kwargs) -> ModuleResult:
         start = time.time()
         timeout = int(kwargs.get("timeout", DEFAULT_TIMEOUT))
+        # 资源档位:抓取截断随档(body 缓冲是指纹阶段内存大头;
+        # 无 profile 时维持历史 200KB 行为)
+        profile = kwargs.get("profile")
+        body_cap = int(profile.fp_body_cap) if profile is not None else 200 * 1024
         # target 是 URL 或 host[:port]
         url = target if target.startswith("http") else f"http://{target}"
 
@@ -120,14 +143,14 @@ class FingerprintModule(BaseModule):
                 except (urllib.error.URLError, OSError):
                     raise e  # 两个 scheme 都失败,抛原始错误
 
-            body = resp.read(200 * 1024).decode("utf-8", errors="ignore")
+            body = (await asyncio.to_thread(resp.read, body_cap)).decode("utf-8", errors="ignore")
             status = resp.status
             headers = {k: v for k, v in resp.headers.items()}
             resp.close()
         except urllib.error.HTTPError as e:
             # 4xx/5xx 也保留响应(404 也有 server header)
             try:
-                body = e.read(200 * 1024).decode("utf-8", errors="ignore")
+                body = (await asyncio.to_thread(e.read, body_cap)).decode("utf-8", errors="ignore")
             except Exception:
                 body = ""
             status = e.code

@@ -26,8 +26,11 @@ from typing import Any
 
 # 让 from arl_lite import ... 能用
 from . import __version__
+from .brand import BANNER, NAME, NAME_ZH, TAGLINE
 from .db.storage import Storage, get_default_workspace_root
 from .core.task_runner import TaskRunner
+from .core.profiles import get_profile
+from .core.resource_guard import ResourceGuard
 from .core.signal_handler import GracefulShutdown
 from .modules.registry import discover_modules
 
@@ -81,19 +84,20 @@ def _ensure_workspace_exists(name: str) -> int:
     return 1
 
 
-def _print_table(rows: list[dict], cols: list[str] | None = None) -> None:
+def _print_table(rows: list[dict], cols: list[str] | None = None, file=None) -> None:
     """简单表格输出(无 rich 降级)"""
+    out = file or sys.stdout
     if not rows:
-        print("(empty)")
+        print("(empty)", file=out)
         return
     if cols is None:
         cols = list(rows[0].keys())
     widths = {c: max(len(c), max(len(str(r.get(c, ""))) for r in rows)) for c in cols}
     sep = "  "
-    print(sep.join(c.ljust(widths[c]) for c in cols))
-    print(sep.join("-" * widths[c] for c in cols))
+    print(sep.join(c.ljust(widths[c]) for c in cols), file=out)
+    print(sep.join("-" * widths[c] for c in cols), file=out)
     for r in rows:
-        print(sep.join(str(r.get(c, "")).ljust(widths[c]) for c in cols))
+        print(sep.join(str(r.get(c, "")).ljust(widths[c]) for c in cols), file=out)
 
 
 def _print_json(obj: Any, file=None) -> None:
@@ -159,6 +163,12 @@ def _md_cell(v) -> str:
 # 子命令
 # ============================================
 
+def _fingerprint_rule_cache() -> dict:
+    """指纹编译缓存(dict)——看门狗软水位收缩对象,重建只花一次冷编译"""
+    from .core import fingerprint_engine
+    return getattr(fingerprint_engine, "_RULE_CODE", {})
+
+
 def cmd_run(args) -> int:
     """跑一个扫描任务"""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -174,8 +184,37 @@ def cmd_run(args) -> int:
         print("[!] target contains null byte", file=sys.stderr)
         return 2
 
-    storage = Storage(workspace=args.workspace)
-    runner = TaskRunner(storage=storage, workspace_id=storage.workspace_id)
+    # 资源档位(未知名在此报错并列出可选档)
+    try:
+        profile = get_profile(getattr(args, "profile", None))
+    except ValueError as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 2
+
+    storage = Storage(workspace=args.workspace, tuning=profile.storage_tuning())
+    # 内存看门狗:仅当档位低于本机可用时才有意义;default 档不设限(行为不变)。
+    # 阈值取"本机内存"查不到就退回档位内存下限(提示值,如实打印来源)。
+    guard = None
+    try:
+        with open("/proc/meminfo", "rb") as f:
+            for line in f:
+                if line.startswith(b"MemTotal:"):
+                    total_mb = int(line.split()[1]) // 1024
+                    break
+            else:
+                total_mb = None
+    except OSError:
+        total_mb = None
+    if profile.name != "default" or (total_mb is not None and total_mb <= 2048):
+        # 软水位 70% / 硬顶 90%(留 10% 给系统,不硬闯 OOM)
+        cap = total_mb if total_mb is not None else 2048
+        guard = ResourceGuard(
+            soft_mb=cap * 0.70, hard_mb=cap * 0.90,
+            caches=[_fingerprint_rule_cache()],
+        )
+
+    runner = TaskRunner(storage=storage, workspace_id=storage.workspace_id,
+                        profile=profile, guard=guard)
 
     # SIGTERM 优雅停止
     shutdown = GracefulShutdown(runner)
@@ -198,9 +237,19 @@ def cmd_run(args) -> int:
     else:
         modules = ["subfinder", "crtsh"]  # 默认
 
+    # edge 档不拉 nuclei 子进程(几百 MB 级),选了就诚实告知后果
+    if not profile.nuclei_default and "nuclei" in modules:
+        print("[!] profile=edge: nuclei 子进程内存占用大,建议去掉,"
+              "或接受可能触及硬顶被看门狗拦下", file=sys.stderr)
+
+    print(BANNER.strip())
+    print()
     print(f"[+] workspace: {args.workspace}")
     print(f"[+] target: {args.target}")
     print(f"[+] modules: {modules}")
+    print(f"[+] profile: {profile.name}({profile.desc}, 内存下限 {profile.memory_floor},"
+          f" 端口并发 {profile.port_concurrency}, 爬虫 {profile.crawler_max_pages} 页,"
+          f" SQLite cache {profile.sqlite_cache_kb}KB/mmap {profile.sqlite_mmap_mb}MB)")
     print()
 
     async def _go():
@@ -210,7 +259,12 @@ def cmd_run(args) -> int:
             preset=args.preset,
         )
 
-    result = asyncio.run(_go())
+    try:
+        result = asyncio.run(_go())
+    except asyncio.CancelledError:
+        return 130
+    if shutdown.shutdown_requested:
+        return 130
 
     print()
     print(f"[+] done in {result.duration_seconds:.1f}s")
@@ -227,6 +281,33 @@ def cmd_run(args) -> int:
             mark = "✓" if src.ok else "✗"
             extra = f" ({src.error})" if src.error else ""
             print(f"    {mark} {src.source}: {len(src.data)} found in {src.duration:.1f}s{extra}")
+
+    # 交互升级:收尾给"严重度分布 + 下一步"摘要(cron/人都能一眼读)
+    try:
+        _sev = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+        for row in storage.query("findings", limit=10000):
+            s = str(row.get("severity") or "info").lower()
+            _sev[s if s in _sev else "info"] += 1
+        if any(_sev.values()):
+            print()
+            parts = [f"{k}:{v}" for k, v in _sev.items() if v]
+            print(f"[i] findings 逐级分布: {'  '.join(parts)}")
+            if _sev["critical"] or _sev["high"]:
+                top = [f"{r.get('title')}@{str(r.get('target'))[:40]}"
+                       for r in storage.query(
+                           "findings",
+                           filter_sql="severity in ('critical','high')",
+                           limit=5)]
+                print("[!] 高危速览:")
+                for t in top:
+                    print(f"    - {t}")
+    except Exception as e:  # 摘要失败不影响任务本身,降级为不打
+        log.debug(f"summary skipped: {e}")
+    print()
+    # 提示统一用安装名 arl-lite(sys.argv[0] 经 python -m 启动时是
+    # __main__.py,对用户没有可复制性)
+    print(f"[i] 下一步: arl-lite export html -w {args.workspace}"
+          f" -o {args.workspace}_report.html   # 生成单文件 HTML 报告")
 
     # 退出码:任一源成功即 0(部分降级 ≠ 全盘失败,cron/脚本才好判断);
     # 全部失败(或没跑成任何源)才非零
@@ -310,9 +391,11 @@ def cmd_export(args) -> int:
         elif fmt == "markdown":
             _print_markdown(data, file=file)
         elif fmt == "table":
+            # -o 时表格同样写入文件(旧版 table 只走 stdout,-o 产出 0 字节文件)
+            out = file if file is not None else sys.stdout
             for table, rows in data.items():
-                print(f"\n=== {table} ({len(rows)} rows) ===")
-                _print_table(rows)
+                print(f"\n=== {table} ({len(rows)} rows) ===", file=out)
+                _print_table(rows, file=out)
         else:
             print(f"[!] unknown format: {fmt}", file=sys.stderr)
             return 2
@@ -697,6 +780,80 @@ def cmd_notify_test(args) -> int:
     return 1
 
 
+def cmd_notify_config_set(args) -> int:
+    """持久化 webhook 配置(watch start 会加载)
+
+    -w 指定 workspace 时写 workspace_dir/notify.json(与 notify set 同位);
+    不带 -w 写全局配置(所有 workspace 的 fallback)
+    """
+    from dataclasses import asdict
+    from .notify import WebhookConfig, save_webhook_config
+    try:
+        cfg = WebhookConfig(
+            url=args.url or "",
+            provider=args.provider,
+            min_severity=args.min_severity,
+            timeout=args.timeout,
+            enabled=not args.disable,
+        )
+    except ValueError as e:
+        print(f"[!] config error: {e}", file=sys.stderr)
+        return 2
+    workspace = getattr(args, "workspace", None)
+    if workspace:
+        storage = Storage(workspace=workspace)
+        _save_config(storage.workspace_dir / "notify.json", asdict(cfg))
+        where = f"workspace '{workspace}'"
+    else:
+        path = save_webhook_config(cfg)
+        where = str(path)
+    print(f"[+] webhook config saved: {where}")
+    print(f"    provider={cfg.provider} min_severity={cfg.min_severity} enabled={cfg.enabled}")
+    if cfg.provider != "local":
+        print(f"    url: {cfg.url}")
+    print("[i] 'arl-lite watch start' 现在会按此配置发告警")
+    return 0
+
+
+def cmd_notify_config_show(args) -> int:
+    """查看持久化的 webhook 配置(-w 看指定 workspace,否则全局)"""
+    workspace = getattr(args, "workspace", None)
+    if workspace:
+        cfg = _load_webhook(Storage(workspace=workspace))
+        scope = f"workspace '{workspace}'"
+    else:
+        from .notify import load_webhook_config
+        cfg = load_webhook_config()
+        scope = "global"
+    if cfg is None:
+        print(f"[i] no persisted webhook config ({scope}; use 'arl-lite notify config set' to save one)")
+        return 0
+    print(f"[i] persisted webhook config ({scope}):")
+    print(f"    provider={cfg.provider} min_severity={cfg.min_severity} enabled={cfg.enabled} timeout={cfg.timeout}s")
+    if cfg.provider != "local":
+        print(f"    url: {cfg.url}")
+    return 0
+
+
+def cmd_notify_config_clear(args) -> int:
+    """清除持久化的 webhook 配置(-w 清指定 workspace,否则全局)"""
+    workspace = getattr(args, "workspace", None)
+    if workspace:
+        path = Storage(workspace=workspace).workspace_dir / "notify.json"
+        if path.exists():
+            path.unlink()
+            print(f"[+] webhook config cleared (workspace '{workspace}')")
+            return 0
+        print(f"[i] no persisted webhook config (workspace '{workspace}')")
+        return 0
+    from .notify import clear_webhook_config
+    if clear_webhook_config():
+        print("[+] webhook config cleared")
+        return 0
+    print("[i] no persisted webhook config")
+    return 0
+
+
 def cmd_watch_add(args) -> int:
     """添加 watch target"""
 
@@ -708,22 +865,25 @@ def cmd_watch_add(args) -> int:
         print(f"[!] watch target too long: {len(args.target)} > 1000", file=sys.stderr)
         return 2
 
-    storage = Storage(workspace=args.workspace if hasattr(args, "workspace") else "default")
-    # 单进程内:复用全局 watcher 状态(简化)
-    state_dir = Path.home() / ".arl-lite" / "watch"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    state_file = state_dir / "watch.json"
+    storage, state_file = _watch_state(args)
+    if args.interval < 60:
+        print("[!] interval must be >= 60 seconds", file=sys.stderr)
+        return 2
 
     targets = []
     if state_file.exists():
         try:
             targets = json.loads(state_file.read_text())
-        except Exception:
-            targets = []
+        except Exception as e:
+            print(f"[!] invalid watch configuration: {e}", file=sys.stderr)
+            return 2
 
     modules = None
     if args.modules:
         modules = [m.strip() for m in args.modules.split(",") if m.strip()]
+        if not modules or any(m not in discover_modules() for m in modules):
+            print("[!] invalid watch modules", file=sys.stderr)
+            return 2
 
     entry = {
         "target": args.target,
@@ -732,7 +892,7 @@ def cmd_watch_add(args) -> int:
     }
     targets = [t for t in targets if t["target"] != args.target]
     targets.append(entry)
-    state_file.write_text(json.dumps(targets, indent=2, ensure_ascii=False))
+    _save_config(state_file, targets)
     print(f"[+] watch: added {args.target} (interval={args.interval}s)")
     print(f"    state: {state_file}")
     return 0
@@ -740,15 +900,14 @@ def cmd_watch_add(args) -> int:
 
 def cmd_watch_remove(args) -> int:
     """移除 watch target"""
-    state_dir = Path.home() / ".arl-lite" / "watch"
-    state_file = state_dir / "watch.json"
+    _, state_file = _watch_state(args)
     if not state_file.exists():
         print("[!] no watch state")
         return 1
     targets = json.loads(state_file.read_text())
     before = len(targets)
     targets = [t for t in targets if t["target"] != args.target]
-    state_file.write_text(json.dumps(targets, indent=2, ensure_ascii=False))
+    _save_config(state_file, targets)
     if len(targets) < before:
         print(f"[+] removed {args.target}")
         return 0
@@ -758,8 +917,7 @@ def cmd_watch_remove(args) -> int:
 
 def cmd_watch_list(args) -> int:
     """列出 watch targets"""
-    state_dir = Path.home() / ".arl-lite" / "watch"
-    state_file = state_dir / "watch.json"
+    _, state_file = _watch_state(args)
     if not state_file.exists():
         print("[i] no watch targets (use `arl-lite watch add` first)")
         return 0
@@ -779,8 +937,7 @@ def cmd_watch_start(args) -> int:
     """启动 watch 调度器(同步跑,Ctrl+C 退出)"""
     from .core.watcher import Watcher
 
-    state_dir = Path.home() / ".arl-lite" / "watch"
-    state_file = state_dir / "watch.json"
+    storage, state_file = _watch_state(args)
     if not state_file.exists():
         print("[!] no watch state")
         return 1
@@ -789,8 +946,18 @@ def cmd_watch_start(args) -> int:
         print("[!] no watch targets")
         return 1
 
-    storage = Storage(workspace=getattr(args, "workspace", "default"))
-    w = Watcher(storage)
+    # webhook 接线(ARL-03):优先本 workspace 持久化配置(notify set -w),
+    # 没有则回落全局配置(notify config set);两者都无才视为未配置。
+    webhook_cfg = _load_webhook(storage)
+    if webhook_cfg is None:
+        from .notify import load_webhook_config
+        webhook_cfg = load_webhook_config()
+    if webhook_cfg is not None and webhook_cfg.enabled:
+        print(f"[i] webhook: {webhook_cfg.provider} min_severity={webhook_cfg.min_severity}")
+    else:
+        webhook_cfg = None
+        print("[i] webhook: 未配置('arl-lite notify set -w' 可按 workspace 持久化,watch 告警需要它)")
+    w = Watcher(storage, webhook_config=webhook_cfg)
     skipped = 0
     for t in targets_data:
         # 历史坏 entry(如空 target)跳过并告警,不中断整个 watch
@@ -823,6 +990,11 @@ def cmd_watch_start(args) -> int:
         except Exception:
             pass
         while w.is_running():
+            # watch stop 的落地通道:标记文件(跨进程,前台调度器每秒查一次)
+            if (state_file.parent / "watch.stop").exists():
+                (state_file.parent / "watch.stop").unlink(missing_ok=True)
+                print("[i] watch stop requested via 'watch stop'")
+                break
             stop_event.wait(timeout=1.0)
     except KeyboardInterrupt:
         print("\n[!] Ctrl+C, stopping")
@@ -833,8 +1005,73 @@ def cmd_watch_start(args) -> int:
 
 
 def cmd_watch_stop(args) -> int:
-    """watch stop(同 start 一样立刻返回,因为是同步)"""
-    print("[i] watch 是同步模式,直接 Ctrl+C 退出 start 即可")
+    """watch stop:写停止标记到本 workspace,运行中的 watch start ≤1s 内优雅退出"""
+    _, state_file = _watch_state(args)
+    stop_path = state_file.parent / "watch.stop"
+    try:
+        stop_path.write_text("stop\n", encoding="utf-8")
+    except OSError as e:
+        print(f"[!] cannot write stop marker {stop_path}: {e}", file=sys.stderr)
+        return 1
+    print(f"[+] stop marker written: {stop_path}")
+    print("[i] running 'watch start' (this workspace) will exit within ~1s")
+    return 0
+
+
+def _save_config(path: Path, value) -> None:
+    """Replace a complete config file instead of exposing a partial write."""
+    import os
+    import tempfile
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def _watch_state(args):
+    """watch 列表按 workspace 隔离(workspace_dir/watch.json)。
+
+    default workspace 且本地无配置时迁移历史全局 watch.json(只迁移
+    default,不复制进命名 workspace,也不覆盖历史文件)。
+    """
+    storage = Storage(workspace=getattr(args, "workspace", "default"))
+    path = storage.workspace_dir / "watch.json"
+    legacy = Path.home() / ".arl-lite" / "watch" / "watch.json"
+    if storage.workspace == "default" and not path.exists() and legacy.exists():
+        _save_config(path, json.loads(legacy.read_text(encoding="utf-8")))
+    return storage, path
+
+
+def _load_webhook(storage):
+    """加载本 workspace 持久化的通知配置;缺失/损坏返回 None。"""
+    from .notify import WebhookConfig
+    path = storage.workspace_dir / "notify.json"
+    if not path.exists():
+        return None
+    try:
+        return WebhookConfig(**json.loads(path.read_text(encoding="utf-8")))
+    except (ValueError, TypeError) as e:
+        print(f"[!] invalid notify configuration: {e}", file=sys.stderr)
+        return None
+
+
+def cmd_notify_set(args) -> int:
+    """Persist configuration for future watch starts; never send a message."""
+    from dataclasses import asdict
+    from .notify import WebhookConfig
+    try:
+        config = WebhookConfig(url=args.url or "", provider=args.provider,
+                               min_severity=args.min_severity, timeout=args.timeout)
+    except ValueError as exc:
+        print(f"[!] config error: {exc}", file=sys.stderr)
+        return 2
+    storage = Storage(workspace=args.workspace)
+    _save_config(storage.workspace_dir / "notify.json", asdict(config))
+    print(f"[+] notification configuration saved for {storage.workspace}")
     return 0
 
 
@@ -857,8 +1094,11 @@ def cmd_tools_check(args) -> int:
 
 
 def cmd_version(args) -> int:
-    print(f"arl-lite {__version__}")
+    from .brand import NAME, NAME_ZH, TAGLINE
+    print(f"{NAME} {NAME_ZH} {__version__}")
+    print(TAGLINE)
     print(f"Python {sys.version.split()[0]}")
+    print(f"profiles: default(≥1.5GB) / vps(512MB~1.5GB) / edge(≥128MB)")
     return 0
 
 
@@ -876,7 +1116,7 @@ def cmd_mcp(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="arl-lite",
-        description="灯塔 ARL 降级增强版:2G 内存友好的资产侦察工具",
+        description=f"{NAME} {NAME_ZH} {__version__} · {TAGLINE} · 2G 内存友好",
     )
     p.add_argument("--log-level", default="INFO", help="日志级别(默认: INFO)")
     # 注:--workspace 不放全局,放每个子命令里,避免 argparse 冲突
@@ -889,13 +1129,15 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("-t", "--target", required=True, help="目标(域名/IP/URL)")
     pr.add_argument("-m", "--modules", help="模块列表(逗号分隔,默认: subfinder,crtsh)")
     pr.add_argument("-p", "--preset", help="preset 名(Phase 2 实现)")
+    pr.add_argument("--profile", choices=["default", "vps", "edge"], default=None,
+                    help="资源档位: default(≥1.5GB)/vps(512MB~1.5GB)/edge(128MB 小机)")
     pr.add_argument("-w", "--workspace", help="工作空间名(可放在 run 后面,等同于全局 --workspace)", default="default")
     pr.set_defaults(func=cmd_run)
 
     # query
     pq = sub.add_parser("query", help="查询资产")
     pq.add_argument("table", choices=["domains", "hosts", "ports", "sites", "findings",
-                                        "tasks", "source_status", "correlations", "asset_changes"])
+                                        "tasks", "source_status", "correlations", "asset_changes", "asset_observations"])
     pq.add_argument("-f", "--filter", help="SQL WHERE 子句(不含 WHERE 关键字)")
     pq.add_argument("-l", "--limit", type=int, default=50)
     pq.add_argument("-w", "--workspace", help="工作空间名", default="default")
@@ -1099,21 +1341,53 @@ def build_parser() -> argparse.ArgumentParser:
     pnft.add_argument("--min-severity", default="info", choices=["info", "low", "medium", "high", "critical"])
     pnft.add_argument("--timeout", type=int, default=10)
     pnft.set_defaults(func=cmd_notify_test)
+    pnset = pnf_sub.add_parser("set", help="保存当前 workspace 的 watch 通知配置（不发送）")
+    pnset.add_argument("-w", "--workspace", default="default")
+    pnset.add_argument("--url")
+    pnset.add_argument("--provider", default="generic", choices=["generic", "ntfy", "slack", "local"])
+    pnset.add_argument("--min-severity", default="high", choices=["info", "low", "medium", "high", "critical"])
+    pnset.add_argument("--timeout", type=int, default=10)
+    pnset.set_defaults(func=cmd_notify_set)
+
+    pnfc = pnf_sub.add_parser("config", help="持久化 webhook 配置(watch start 加载)")
+    pnfc_sub = pnfc.add_subparsers(dest="notify_config_cmd", required=True)
+    pnfs = pnfc_sub.add_parser("set", help="保存配置")
+    pnfs.add_argument("-w", "--workspace", default=None,
+                      help="写到指定 workspace(省略 = 全局 fallback)")
+    pnfs.add_argument("--url", required=True, help="webhook URL(ntfy/Slack/自建)")
+    pnfs.add_argument("--provider", default="generic", choices=["generic", "ntfy", "slack", "local"])
+    pnfs.add_argument("--min-severity", default="high", choices=["info", "low", "medium", "high", "critical"],
+                      help="告警阈值(默认 high;想收任务完成通知用 info)")
+    pnfs.add_argument("--timeout", type=int, default=10)
+    pnfs.add_argument("--disable", action="store_true", help="保存为禁用状态")
+    pnfs.set_defaults(func=cmd_notify_config_set)
+    pnfw = pnfc_sub.add_parser("show", help="查看已保存配置")
+    pnfw.add_argument("-w", "--workspace", default=None,
+                      help="查看指定 workspace 配置(省略 = 全局)")
+    pnfw.set_defaults(func=cmd_notify_config_show)
+    pnfx = pnfc_sub.add_parser("clear", help="清除已保存配置")
+    pnfx.add_argument("-w", "--workspace", default=None,
+                      help="清除指定 workspace 配置(省略 = 全局)")
+    pnfx.set_defaults(func=cmd_notify_config_clear)
 
     # watch (v0.7)
     pwa = sub.add_parser("watch", help="持续监控 / Watch 模式")
     pwa_sub = pwa.add_subparsers(dest="watch_cmd", required=True)
     pwaa = pwa_sub.add_parser("add", help="添加 watch target")
     pwaa.add_argument("target", help="目标域名/IP")
+    pwaa.add_argument("-w", "--workspace", default="default")
     pwaa.add_argument("-m", "--modules", help="逗号分隔 module 列表")
     pwaa.add_argument("--interval", type=int, default=86400, help="重跑间隔秒(默认 86400=24h)")
     pwaa.set_defaults(func=cmd_watch_add)
     pwar = pwa_sub.add_parser("remove", help="移除 watch target")
     pwar.add_argument("target", help="目标")
+    pwar.add_argument("-w", "--workspace", default="default")
     pwar.set_defaults(func=cmd_watch_remove)
     pwal = pwa_sub.add_parser("list", help="列出 watch targets")
+    pwal.add_argument("-w", "--workspace", default="default")
     pwal.set_defaults(func=cmd_watch_list)
     pwas = pwa_sub.add_parser("start", help="启动 watch 调度器(前台运行,Ctrl+C 停止)")
+    pwas.add_argument("-w", "--workspace", default="default")
     pwas.set_defaults(func=cmd_watch_start)
     pwap = pwa_sub.add_parser("stop", help="停止 watch 调度器")
     pwap.set_defaults(func=cmd_watch_stop)

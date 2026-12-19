@@ -251,6 +251,24 @@ CREATE TABLE IF NOT EXISTS source_status (
 CREATE INDEX IF NOT EXISTS idx_source_status_task ON source_status(task_id);
 CREATE INDEX IF NOT EXISTS idx_source_status_ws_ok ON source_status(workspace_id, ok);
 
+-- One measurement per asset/source/run; current asset rows are a projection.
+-- UNKNOWN is an incomplete measurement, never evidence of disappearance.
+CREATE TABLE IF NOT EXISTS asset_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id INTEGER NOT NULL,
+    task_id INTEGER NOT NULL,
+    asset_type TEXT NOT NULL,
+    asset_hash TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('PRESENT', 'ABSENT', 'UNKNOWN')),
+    payload TEXT,
+    observed_at TEXT NOT NULL,
+    UNIQUE(workspace_id, task_id, asset_type, asset_hash, source),
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_observations_run ON asset_observations(workspace_id, task_id);
+CREATE INDEX IF NOT EXISTS idx_observations_asset ON asset_observations(workspace_id, asset_type, asset_hash, source);
+
 -- ----------------------------------------------------------------------------
 -- 9. asset_changes —— 变更事件表(真 diff,替代"定期重扫冒充监控")
 -- ----------------------------------------------------------------------------
@@ -328,12 +346,32 @@ CREATE TABLE IF NOT EXISTS correlations (
     matched_count INTEGER DEFAULT 0,
     evidence TEXT,                     -- JSON,执行引擎的中间结果
     detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'resolved')),
+    evaluated_run TEXT,                -- UUID of latest successful matching evaluation
+    resolved_run TEXT,                 -- successful evaluation that closed this hit
+    resolved_at TIMESTAMP,
     UNIQUE(workspace_id, rule_name, target),
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_correlations_ws_rule ON correlations(workspace_id, rule_name);
 CREATE INDEX IF NOT EXISTS idx_correlations_ws_risk ON correlations(workspace_id, risk DESC);
+
+-- Append-only evidence snapshots; the correlations table is the latest state.
+CREATE TABLE IF NOT EXISTS correlation_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id INTEGER NOT NULL,
+    rule_name TEXT NOT NULL,
+    target TEXT,
+    evaluated_run TEXT NOT NULL,
+    status TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    recorded_at TIMESTAMP NOT NULL,
+    UNIQUE(workspace_id, rule_name, target, evaluated_run, status),
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_correlation_history_ws_rule
+ON correlation_history(workspace_id, rule_name);
 
 -- ----------------------------------------------------------------------------
 -- 13. fingerprints —— 指纹规则缓存(避免每次重新解析 webapp.json)
@@ -402,6 +440,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS findings_fts USING fts5(
 );
 
 -- FTS 触发器:同步主表增删改
+-- UPDATE 触发器用 UPDATE OF 收窄:只在全文列出现在 SET 里时才重建索引。
+-- 重扫热路径(upsert 的 DO UPDATE SET last_seen=...)不触碰全文列,
+-- 旧版全量 UPDATE 触发器让每次重扫都白做一次 FTS delete+insert。
+-- 老库迁移由 storage._migrate_fts_update_triggers 按需做(幂等),
+-- 这里保持 IF NOT EXISTS:多进程并发首次建库也不会撞 "already exists" 
 -- sites
 CREATE TRIGGER IF NOT EXISTS sites_ai AFTER INSERT ON sites BEGIN
     INSERT INTO sites_fts(rowid, url, title, tech) VALUES (new.id, new.url, new.title, new.tech);
@@ -409,7 +452,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS sites_ad AFTER DELETE ON sites BEGIN
     INSERT INTO sites_fts(sites_fts, rowid, url, title, tech) VALUES ('delete', old.id, old.url, old.title, old.tech);
 END;
-CREATE TRIGGER IF NOT EXISTS sites_au AFTER UPDATE ON sites BEGIN
+CREATE TRIGGER IF NOT EXISTS sites_au AFTER UPDATE OF url, title, tech ON sites BEGIN
     INSERT INTO sites_fts(sites_fts, rowid, url, title, tech) VALUES ('delete', old.id, old.url, old.title, old.tech);
     INSERT INTO sites_fts(rowid, url, title, tech) VALUES (new.id, new.url, new.title, new.tech);
 END;
@@ -421,7 +464,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS domains_ad AFTER DELETE ON domains BEGIN
     INSERT INTO domains_fts(domains_fts, rowid, domain) VALUES ('delete', old.id, old.domain);
 END;
-CREATE TRIGGER IF NOT EXISTS domains_au AFTER UPDATE ON domains BEGIN
+CREATE TRIGGER IF NOT EXISTS domains_au AFTER UPDATE OF domain ON domains BEGIN
     INSERT INTO domains_fts(domains_fts, rowid, domain) VALUES ('delete', old.id, old.domain);
     INSERT INTO domains_fts(rowid, domain) VALUES (new.id, new.domain);
 END;
@@ -435,7 +478,7 @@ CREATE TRIGGER IF NOT EXISTS findings_ad AFTER DELETE ON findings BEGIN
     INSERT INTO findings_fts(findings_fts, rowid, title, description, target, cve)
         VALUES ('delete', old.id, old.title, old.description, old.target, old.cve);
 END;
-CREATE TRIGGER IF NOT EXISTS findings_au AFTER UPDATE ON findings BEGIN
+CREATE TRIGGER IF NOT EXISTS findings_au AFTER UPDATE OF title, description, target, cve ON findings BEGIN
     INSERT INTO findings_fts(findings_fts, rowid, title, description, target, cve)
         VALUES ('delete', old.id, old.title, old.description, old.target, old.cve);
     INSERT INTO findings_fts(rowid, title, description, target, cve)

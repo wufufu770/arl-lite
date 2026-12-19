@@ -9,6 +9,8 @@ DNS 详细记录枚举 module。
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 
@@ -36,7 +38,12 @@ class DNSModule(BaseModule):
         timeout = int(kwargs.get("timeout", 5))
 
         try:
-            result = lookup(target_domain, server=dns_server, timeout=timeout)
+            # lookup 内部已是单 socket 7 类记录并发(WP5),同步 select 循环:
+            # 入线程跑,事件循环不冻结;should_stop 穿透,停止后不再发新查询
+            result = await asyncio.to_thread(
+                lookup, target_domain, server=dns_server, timeout=timeout,
+                should_stop=self.should_stop,
+            )
         except Exception as e:
             log.exception(f"dns lookup failed: {e}")
             return ModuleResult(
@@ -48,6 +55,21 @@ class DNSModule(BaseModule):
 
         # 汇总
         total_records = sum(len(v) for k, v in result.items() if isinstance(v, list))
+
+        def _addr_evidence(r: dict) -> str:
+            """A/AAAA evidence 与 target 口径一致(name=查询域)。
+
+            经 CNAME 链解析时 DNS answer 的 owner name 是链末端主机,
+            直接 str(r) 会出现 target 是查询域、evidence.name 是 CNAME
+            末端的矛盾展示(实测反馈);链末端另存 cname_chain 字段。
+            """
+            rec = dict(r)
+            answer_name = rec.pop("name", "")
+            if answer_name and answer_name.rstrip(".") != target_domain.rstrip("."):
+                rec["cname_chain"] = answer_name
+            rec["name"] = target_domain
+            return json.dumps(rec, ensure_ascii=False, default=str)
+
         # 入库 — DNS 记录作为 finding 存(便于搜索)
         if result.get("A"):
             for r in result["A"]:
@@ -57,7 +79,7 @@ class DNSModule(BaseModule):
                     finding_type="dns_a",
                     title=f"A: {r['value']}",
                     description=f"DNS A record",
-                    evidence=str(r),
+                    evidence=_addr_evidence(r),
                     severity="info",
                     source=self.name,
                 )
@@ -69,7 +91,7 @@ class DNSModule(BaseModule):
                     finding_type="dns_aaaa",
                     title=f"AAAA: {r['value']}",
                     description=f"DNS AAAA record",
-                    evidence=str(r),
+                    evidence=_addr_evidence(r),
                     severity="info",
                     source=self.name,
                 )

@@ -19,6 +19,8 @@ import asyncio
 import logging
 from typing import AsyncIterator
 
+from . import valid_hostname
+
 log = logging.getLogger("arl_lite.integrations.subfinder")
 
 DEFAULT_BINARY = "subfinder"
@@ -94,6 +96,11 @@ async def run_subfinder(
         proc.kill()
         await proc.wait()
         raise TimeoutError(f"subfinder timeout after {timeout}s")
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.communicate()
+        raise
 
     partial_error = None
     if proc.returncode != 0:
@@ -106,7 +113,8 @@ async def run_subfinder(
             _status["partial_error"] = partial_error
 
     # 解析 JSON Lines 输出
-    seen = set()
+    seen: set[str] = set()
+    domain_lower = domain.lower()
     for line in stdout.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
@@ -121,18 +129,22 @@ async def run_subfinder(
             # 后缀必须按 label 边界:endswith(domain) 会把 notexample.com
             # 误判成 example.com 的子域(与 crtsh/otx 等源同款语义)
             lowered = host.lower()
-            if lowered != domain.lower() and not lowered.endswith("." + domain):
+            if lowered != domain_lower and not lowered.endswith("." + domain_lower):
                 continue
-            if valid_hostname(host) and host not in seen:
-                seen.add(host)
+            # 去重键用 lowered:旧代码 add(host)/yield lowered,大小写不同的
+            # 同一主机既漏去重又可能双写
+            if valid_hostname(lowered) and lowered not in seen:
+                seen.add(lowered)
                 yield lowered
         except json.JSONDecodeError:
-            # 兼容纯文本输出
+            # 兼容纯文本输出(单行裸域名)
+            # 修复:旧代码 yield lowered 后又 yield line.lower(),同值双 yield,
+            # 且 seen 按原大小写记录、输出是小写,去重恒失效
             lowered = line.lower()
-            if lowered.endswith("." + domain) and valid_hostname(line) and line not in seen:
-                seen.add(line)
+            if (lowered != domain_lower and lowered.endswith("." + domain_lower)
+                    and valid_hostname(lowered) and lowered not in seen):
+                seen.add(lowered)
                 yield lowered
-                yield line.lower()
 
 
 async def collect_subdomains(

@@ -4,6 +4,7 @@ WHOIS module — 查域名注册信息。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -30,7 +31,12 @@ class WhoisModule(BaseModule):
         timeout = int(kwargs.get("timeout", 10))
 
         try:
-            result = whois_query(target_domain, timeout=timeout)
+            # whois_query 是同步 socket(43 端口文本协议,timeout 默认 10s):
+            # 入线程跑,事件循环不冻结;should_stop 穿透到读循环
+            result = await asyncio.to_thread(
+                whois_query, target_domain, timeout=timeout,
+                should_stop=self.should_stop,
+            )
         except Exception as e:
             log.exception(f"whois failed: {e}")
             return ModuleResult(

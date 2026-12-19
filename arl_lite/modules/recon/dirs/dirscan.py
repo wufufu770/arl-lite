@@ -78,7 +78,9 @@ class DirscanModule(BaseModule):
             target = f"http://{target}"
 
         timeout = int(kwargs.get("timeout", 10))
-        concurrency = int(kwargs.get("concurrency", 30))
+        # 目录爆破是高请求率操作:并发硬上限 10(外部审查建议),
+        # 默认 30 对小站是 DoS 级压力;kwargs 显式传值也压到上限内
+        concurrency = min(int(kwargs.get("concurrency", 10)), 10)
         wordlist = kwargs.get("wordlist") or DEFAULT_WORDLIST
         max_paths = int(kwargs.get("max_paths", len(wordlist)))
         paths = wordlist[:max_paths]
@@ -97,8 +99,11 @@ class DirscanModule(BaseModule):
                 errors=[f"{type(e).__name__}: {e}"],
             )
 
-        # 只入库有效响应:错误行(status=0/SSL 错)进 sites 表是脏数据
-        valid = [r for r in results if r.get("status", 0) and not r.get("error")]
+        # 只入库有效响应:错误行(status=0/SSL 错)进 sites 表是脏数据;
+        # 404 是目录扫描的预期阴性(实测 117 条入库里 115 条是 404,纯噪声),
+        # 不入库;401/403 是"存在但受保护",保留
+        valid = [r for r in results
+                 if r.get("status", 0) and not r.get("error") and r["status"] != 404]
 
         # 端口从 target 实际取,别硬编码 80/443(自定义端口会记错)
         from urllib.parse import urlparse

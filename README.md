@@ -1,49 +1,55 @@
-# arl-lite
+# arl-lite (Litehouse 轻灯塔)
 
-> 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存机器友好,CLI + TUI,单用户长期资产侦察
+> **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Phase](https://img.shields.io/badge/phase-7-blue)](docs/)
+[![Version](https://img.shields.io/badge/version-0.7.11-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
 
 ## 这是什么
 
-> 目标平台:**Linux**(2G 内存 VPS 场景)。TUI 需要 Unix 终端;CLI 各子命令在标准 Python 3.10+ 环境均可运行。外部工具(nmap/subfinder/nuclei)为可选依赖,按需安装。
+> 目标平台:**Linux**(2G 内存 VPS 场景;`--profile edge` 下 128MB 小机可跑)。TUI 需要 Unix 终端;CLI 各子命令在标准 Python 3.10+ 环境均可运行。外部工具(nmap/subfinder/nuclei)为可选依赖,按需安装。
 
 ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察平台,功能强但资源消耗大(Web UI + MongoDB + 多 worker)。`arl-lite` 把它**重写**为:
 
-- **2 GB 内存机器** 跑得动
+- **2 GB 内存机器** 跑得动(`--profile edge` 压到 128MB,看门狗主动降速)
 - **CLI + TUI**(不要 Web UI)
 - **单用户长期资产侦察**(像 sysadmin 自己的工具)
 - **零外部 pip 依赖**(PyPI 不可达环境也能跑)
-- **全功能保留**:13 个 ARL 核心能力 + 1 个新增(关联分析)+ 4 个扩展
+- **全功能保留**:13 个 ARL 核心能力 + 1 个新增(关联分析)+ 7 个扩展(能力包/资源档位/HTML 报告升级)
 
 ## 特性
 
 | 类别 | 能力 | 状态 |
 |---|---|---|
 | **数据源 (9)** | subfinder / crtsh / rapiddns / hackertarget / otx / dnsdumpster / virustotal / quake / fofa | ✓ |
-| **侦察模块 (8)** | portscan (nmap+Python) / httpx_probe / fingerprint (2015 规则:内置 119 + ARL 库) / dns (自写) / whois / dirscan / nuclei / github | ✓ |
+| **侦察模块 (8)** | portscan (nmap+Python) / httpx_probe / fingerprint (2000+ 规则) / dns (自写) / whois / dirscan / nuclei / github | ✓ |
+| **能力扩展 (4)** | crawler(同站爬虫+robots.txt 合规) / tls_cert(SAN 子域+到期检测) / takeover(子域接管双证据) / exposure(敏感路径 16 检查内容签名) | ✓ |
 | **关联分析 (37 YAML 规则)** | 数据库暴露/管理面板/WordPress/Jenkins/Nacos/Redis/Elasticsearch/SNMP/VNC... | ✓ |
 | **AI 集成 (5 边界 + 4 provider)** | ask / report / explain / suggest / fix × OpenAI/Anthropic/Google/Ollama | ✓ |
-| **交互** | 12 菜单 TUI / MCP stdio JSON-RPC 2.0 (4 工具) / 6 报告格式 + AI report | ✓ |
+| **交互** | 14 菜单 TUI(含数据源健康度) / MCP stdio JSON-RPC 2.0 (4 工具) / 6 报告格式 + AI report | ✓ |
+| **资源档位** | `--profile default/vps/edge`:同一套代码 2GB→128MB 自动收缩缓存/并发,内存看门狗先于系统 OOM 主动降速 | ✓ |
 | **告警** | webhook (ntfy/Slack/通用) + 监控变更事件 + watch 持续模式 | ✓ |
-| **性能** | 入库复用连接(5000 行 58s→10s)+ bulk_insert 批量 API / 并发执行 / FTS5 全文搜索 | ✓ |
+| **性能** | bulk 批量入库(冷表 ~6000 行/s)/ 关联引擎 memoized / 爬虫层级并行 / FTS5 全文搜索 | ✓ |
 | **3 态纪律** | `{ok, data, error}` — 失败源如实记录 | ✓ |
 | **SIGTERM 优雅停止** | 1s 信号 → 1.26s 任务退出 | ✓ |
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.8)
+## 架构 (v0.7.11)
 
 ```
-arl-lite
+arl-lite (Litehouse 轻灯塔)
 ├── arl_lite/
+│   ├── brand.py                      # 品牌单点(NAME/BANNER,换名只动这里) ★ v0.7.9
 │   ├── core/
 │   │   ├── base_module.py            # BaseModule + 3 态 SourceResult/ModuleResult
 │   │   ├── signal_handler.py         # SIGTERM 优雅停止
-│   │   ├── task_runner.py            # TaskRunner(asyncio.gather 并发)
+│   │   ├── task_runner.py            # TaskRunner(asyncio.gather 并发 + 档位注入)
+│   │   ├── process.py                # 可取消子进程(terminate→kill,不留孤儿扫描器) ★ v0.7.10
+│   │   ├── profiles.py               # 资源档位(default/vps/edge)           ★ v0.7.9
+│   │   ├── resource_guard.py         # 内存看门狗(软水位 trim/硬顶拒启)     ★ v0.7.9
 │   │   ├── fingerprint_engine.py     # AST 安全求值指纹匹配
 │   │   ├── correlation_engine.py     # YAML 规则执行器(37 规则)
 │   │   ├── monitor.py                # 监控 CRUD + 变更事件
@@ -52,38 +58,31 @@ arl-lite
 │   ├── db/
 │   │   ├── schema.sql                # 14 表 + 4 视图 + 36 索引 + 9 触发器
 │   │   └── storage.py                # upsert/diff/query/FTS5 + bulk_insert ★ v0.7
-│   ├── integrations/                 # 9 数据源 + portscan + httpx_probe + dns_lookup + whois_lookup
+│   ├── integrations/                 # 9 数据源 + portscan + httpx_probe + dns_lookup
+│   │                                 #   + whois + crawler + tls_info + takeover + exposure
 │   ├── modules/
 │   │   ├── recon/
-│   │   │   ├── domains_hosts/        # 9 个数据源 module
+│   │   │   ├── domains_hosts/        # 9 数据源 module + takeover / tls_cert ★ v0.7.9
 │   │   │   ├── ports/                # portscan
-│   │   │   ├── sites/                # httpx_probe
+│   │   │   ├── sites/                # httpx_probe / crawler                 ★ v0.7.9
 │   │   │   ├── fingerprints/         # fingerprint
 │   │   │   ├── dns/                  # dns / whois
-│   │   │   ├── dirs/                 # dirscan / nuclei
+│   │   │   ├── dirs/                 # dirscan / nuclei / exposure           ★ v0.7.9
 │   │   │   └── github.py             # github 代码泄漏
 │   │   └── analysis/
 │   │       └── rules/                # 37 条 YAML 关联分析规则
 │   ├── ai/                           # AI 集成(5 边界 + 4 provider)
-│   ├── notify/                       # Webhook 通知(ntfy/Slack/通用)        ★ v0.7
+│   ├── notify/                       # Webhook 通知(ntfy/Slack/通用) + store ★ v0.7
 │   ├── mcp/                          # MCP stdio JSON-RPC 2.0
-│   ├── fingerprints/                 # 2015 条指纹(内置 119 + ARL 库 1896,MIT)
-│   ├── tui/                          # 12 菜单 ANSI TUI
-│   ├── cli.py                        # 15+ 子命令
-│   └── cli_report_html.py            # HTML 报告
-├── tests/
-│   ├── test_phase1.py                # 基础
-│   ├── test_phase2.py                # 集成
-│   ├── test_phase3.py                # 关联/监控/调度/TUI/风险
-│   ├── test_phase4.py                # AI 集成
-│   ├── test_phase5.py                # dirscan/nuclei/github/MCP
-│   ├── test_phase6.py                # DNS/WHOIS/HTML
-│   ├── test_phase7.py                # bulk_insert/notify/watcher          ★ v0.7
-│   ├── test_edge.py                  # 13 类边界
-│   └── test_concurrency.py           # 并发 + 隔离
+│   ├── fingerprints/                 # 2000+ 条指纹(内置 119 + ARL 库,MIT)
+│   ├── tui/                          # 14 菜单 ANSI TUI(含数据源健康度)
+│   ├── cli.py                        # 17 子命令(--profile 资源档位)
+│   └── cli_report_html.py            # HTML 报告(源健康度/发现分布/资产明细)
+├── benchmarks/
+│   └── stress.py                     # 极限压测(RLIMIT_AS + 钉核 + 慢站)     ★ v0.7.9
+├── tests/                            # 12 套件,全部离线可跑
 └── docs/
-    ├── PROJECT_PLAN.md               # 1454 行完整设计
-    ├── COMPETITOR_ANALYSIS.md        # 184 行竞品分析
+    ├── PROJECT_PLAN.md               # 完整设计
     └── COMPETITOR_ANALYSIS.md        # 竞品分析(ARL/SpiderFoot 源码直读)
 ```
 
@@ -93,7 +92,7 @@ arl-lite
 
 ```bash
 # 零依赖,直接拷走用
-tar -xzf arl-lite-v0.7.1.tar.gz
+tar -xzf arl-lite-v0.7.9.tar.gz
 cd arl-lite
 
 # 或者 pip install -e . (但其实不需要,stdlib 就够)
@@ -172,10 +171,12 @@ arl-lite notify test \
     --min-severity critical
 
 # Watch 持续监控
-arl-lite watch add example.com --interval 3600 --modules dns,whois
+# notify test 只测试、不保存；先明确保存 watch 使用的配置
+arl-lite notify set -w family-assets --provider ntfy --url https://ntfy.sh/your-secret-topic --min-severity critical
+arl-lite watch add example.com -w family-assets --interval 3600 --modules dns,whois
 arl-lite watch add foo.com --interval 7200
 arl-lite watch list
-arl-lite watch start
+arl-lite watch start -w family-assets
 # 前台运行,Ctrl+C 停止;变更写入 asset_changes,`arl-lite monitor changes` 可查
 ```
 
@@ -207,13 +208,41 @@ arl-lite ai suggest --target example.com
 arl-lite ai fix --rule-id dev_port_public
 ```
 
-## 17 modules
+## 资源档位 (--profile)
+
+同一套代码按机器内存档自动收缩 SQLite 缓存 / 并发 / 爬虫预算,配内存看门狗
+(读 `/proc/self/status` 真实 RSS:超软水位主动清缓存,超硬顶拒启下一个模块并如实报错):
+
+```bash
+arl-lite run -t example.com --profile vps    # 512MB~1.5GB 小机器
+arl-lite run -t example.com --profile edge   # 128MB 边缘小机
+```
+
+| 档位 | 面向 | SQLite cache/mmap | 端口并发 | 爬虫预算(页/并发) | nuclei 子进程 |
+|---|---|---|---|---|---|
+| `default` | ≥1.5GB(2G 设计基线) | 2MB / 64MB | 500 | 30 页 / 4 并发 | 默认跑 |
+| `vps` | 512MB~1.5GB | 2MB / 16MB | 200 | 20 页 / 3 并发 | 默认跑 |
+| `edge` | 128MB 小机 | 512KB / 关 | 100 | 10 页 / 2 并发 | 默认不跑 |
+
+极限压测(`benchmarks/stress.py`,真实 RLIMIT_AS 地址空间上限 + CPU 钉 1 核,
+本地 300ms 慢站模拟高延迟链路,全部真实计算与真实 IO):
+
+- **1.5GB / 1 核**:`--scale 5`(50 万域名入库 + 10000 端口关联)全程 PASS,峰值 RSS < 400MB
+- **128MB / 1 核(edge 档)**:10 万域名 / 2015 指纹 ×100 / 37 关联规则 / 慢网爬取全链路 PASS,
+  峰值 RSS 38MB,地址空间 53MB
+
+> 诚实声明:edge 档适配的是**能跑 CPython 的最小 Linux 设备**(树莓派 Zero /
+> OpenWrt / 旧手机 Termux)。ESP32 这类 MicroPython 设备跑不了本项目依赖的
+> CPython 标准库(sqlite3 / ssl / asyncio / html.parser 均不在 MicroPython 中)。
+
+## 21 modules
 
 ```
 $ arl-lite tools list
-[i] 17 modules available:
+[i] 21 modules available:
   [recon/dirs]
     - dirscan      v0.5.0  目录/文件扫描(80+ 内置路径,启发式过滤)
+    - exposure     v0.1.0  敏感路径暴露探测(16 条检查 × 内容签名验证,零状态码误报)
     - nuclei       v0.5.0  PoC 联动(nuclei binary + 20+ 内建模板 fallback)
   [recon/dns]
     - dns          v0.6.0  DNS 详细记录枚举(A/AAAA/NS/MX/TXT/SOA/CNAME)
@@ -221,20 +250,23 @@ $ arl-lite tools list
   [recon/domains-hosts]
     - crtsh        v0.1.0  通过 crt.sh 证书透明度日志查询子域
     - dnsdumpster  v0.2.0  通过 DNSDumpster 被动查询子域
-    - fofa         v0.2.0  通过 FOFA 网络空间测绘被动查询子域
+    - fofa         v0.2.0  通过 FOFA 网络空间测绘被动查询子域(需要 API key + email)
     - hackertarget v0.2.0  通过 HackerTarget 被动查询子域
     - otx          v0.2.0  通过 AlienVault OTX 被动 DNS 查询子域
-    - quake        v0.2.0  通过 360 Quake 被动查询子域
+    - quake        v0.2.0  通过 360 Quake 被动查询子域(需要 API token)
     - rapiddns     v0.2.0  通过 RapidDNS 被动查询子域
-    - subfinder    v0.1.0  通过 subfinder 枚举子域名
-    - virustotal   v0.2.0  通过 VirusTotal 被动查询子域
+    - subfinder    v0.1.0  通过 subfinder 枚举子域名(主动,聚合 30+ 被动源)
+    - takeover     v0.1.0  子域名接管检测(CNAME 服务指纹 + NX 页签名双证据)
+    - tls_cert     v0.1.0  TLS 证书情报(SAN 子域提取 + 过期/自签/到期检测)
+    - virustotal   v0.2.0  通过 VirusTotal 被动查询子域(需要 API key)
   [recon/external]
     - github       v0.5.0  GitHub 代码泄漏监控
   [recon/fingerprints]
-    - fingerprint  v0.2.0  对 HTTP 响应跑内置指纹库(115 条)
+    - fingerprint  v0.7.1  对 HTTP 响应跑指纹库(2000+ 条,CMS/框架/设备识别)
   [recon/ports]
     - portscan     v0.2.0  端口扫描(nmap 优先,纯 Python fallback)
   [recon/sites]
+    - crawler      v0.1.0  同站爬虫(预算爬取 + JS 接口路径 + 子域提取 + 登录页,robots.txt 合规)
     - httpx_probe  v0.2.0  HTTP 站点探活(标题/状态码/Server/技术栈)
 ```
 
@@ -259,8 +291,20 @@ RSS:  35 MB (跑全部 9 源 + 端口 + 站点)
 ### 并发
 
 ```
-17 module 端到端: ~10-15s (受外部 API 限制)
+21 module 端到端: ~10-15s (受外部 API 限制)
 单 module 单独跑: 0.5-4s
+爬虫:层级并行抓取,33 页 × 300ms RTT 10.8s → 3.4s (3.1x)
+```
+
+### 极限压测 (v0.7.9,benchmarks/stress.py)
+
+真实 RLIMIT_AS 地址空间上限 + CPU 钉 1 核 + 本地 300ms 慢站,五阶段
+(50 万行入库 / 2015 指纹×100 / 37 关联规则 / 慢网爬取探测 / 全链路轮转):
+
+```
+default 档 1548MB/1核: PASS   峰值 RSS 68MB   (--scale 5 加压档也 PASS,<400MB)
+vps      档 1548MB/1核: PASS   峰值 RSS 55MB
+edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 ```
 
 ## 17 子命令
@@ -351,8 +395,56 @@ RSS:  35 MB (跑全部 9 源 + 端口 + 站点)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.11:实测回归修复(13 项,容器实测反馈)
+
+- **P1 MCP run_correlate 崩溃**:hits 非空时撞已删的 `target_type` 字段 →
+  AttributeError;改返回 identity;phase5 补必命中回归用例
+- **P2 关联评估上限漏检**:1000 行 → 默认 10000,规则可用 `max_rows` 覆盖;
+  聚合规则 evidence 截到前 200 行(修掉 30 万行 JSON 塞单行的隐患)
+- **P2 nuclei 启动 +45s**:关更新检查用 v3 正确旗标 `-disable-update-check`
+  (v0.7.10 误删 v2 旗标后每次运行都联网检查更新)
+- **P2 TUI 导出随容器消失**:JSON/HTML 改写 `~/.arl-lite/`(CWD 随
+  `--rm` 销毁)
+- **P3 一批**:github 报错显示格式化后 query(原为 `{target}` 字面量);
+  `export --format table -o` 真正写文件(原 0 字节);CLI 下一步提示统一
+  `arl-lite`(原为 `__main__.py`);`notify config set/show/clear` 支持 `-w`
+  (与 `notify set` 一致,per-workspace 优先、全局 fallback);`watch stop`
+  真停(stop 标记文件,运行中的 start ≤1s 优雅退出);OTX 文案纠正
+  (匿名实测 403,支持 `OTX_API_KEY` 环境变量);workspace 级聚合伪目标
+  (workspace@workspace)不再混进逐资产风险 top 榜;DNS A/AAAA evidence
+  与 target 口径一致(CNAME 链末端另存 cname_chain);nuclei finding 的
+  evidence 剔除整份模板 YAML、name 解析链补 matcher-name 兜底;dirscan
+  404 不再入库(实测 117 条入库里 115 条是 404 噪声)
+
+## v0.7.10:上游 6 个 issue 全部修复(ARL-01..06)
+
+外部代码审查报告的 5 个实测代码缺陷 + 6 个上游未修 issue(PR#8-#13)在本版全部落地:
+
+- **ARL-01 源失败语义**:SourceResult 三态 {ok, data, error};真 0 命中=成功,
+  超时/进程错/解析错浮出,不再把故障伪装成"空结果成功"
+- **ARL-02 取消落地**:Ctrl+C/stop 真正生效——子进程 terminate→kill 不留孤儿
+  扫描器,任务标 STOPPED、CLI 返回 130,源记录 cancelled,teardown 必然执行
+- **ARL-03 watch 配置持久化**:watch 列表按 workspace 隔离(workspace_dir/watch.json,
+  历史全局文件迁移到 default);`notify set -w` 按 workspace 保存通知配置(不发送),
+  watch start 优先取本 workspace 配置、回落全局 `notify config set`
+- **ARL-04 逐轮观测日志**:asset_observations 逐轮记录 PRESENT/ABSENT/UNKNOWN;
+  失败源 → 同目标同源旧观测置 UNKNOWN(测量失败≠资产消失);端口扫描
+  refused=closed 证据、超时=UNKNOWN;watch 变更按轮次归因(task_id)
+- **ARL-05 关联身份与生命周期**:关联目标身份按规则声明(auto/port/site/host/
+  domain/workspace),端口 `tcp://[addr]:port` 区分协议;correlations 状态机
+  active/resolved + correlation_history 逐轮快照;规则失败/截断不清空既有风险;
+  workspace 隔离校验;30+ 内置规则带身份声明
+- **ARL-06 关联 SQL 预算**:规则 SQL 硬预算(超时打断,LIMIT 截断检测),
+  失败规则保留旧风险(ARL-05 语义);v0.7.9 已修的 _conn(sql_budget) 补 budget 校验
+- **实测缺陷重做**:nuclei v3 旗标修正(-j 替代已失效的 -json,移除 -no-update-check,
+  matched-at/matched_at 双解析);限速 -rl 20 -c 10 -no-interactsh;
+  dirscan 并发硬上限 10
+
 ## 已知限制
 
+- **found 口径**是各源的记录数求和(混合单位):dns 计记录数、whois 计字段
+  数、portscan 计 open 端口——它反映"源活跃度",不是资产数;资产数看
+  `stats`/`query` 各表
 - **YAML 解析器**是手写的(支持 scalar/list/literal-block),复杂 YAML 可能解析失败
 - **Nuclei fallback** 模板 22 个,不如社区 5000+ 模板,但纯 stdlib 跑得动
 - **GitHub 搜索**无 token 时 60 req/h,有 token 5000 req/h
@@ -362,17 +454,25 @@ RSS:  35 MB (跑全部 9 源 + 端口 + 站点)
 ## 测试覆盖
 
 ```
-test_phase1.py          6/6  基础
-test_phase2.py          8/8  集成 + 端到端
-test_phase3.py          8/8  关联/监控/调度/TUI/风险
-test_phase4.py          8/8  AI 集成 + 24 bug regression
-test_phase5.py          7/7  dirscan/nuclei/github/MCP
-test_phase6.py          6/6  DNS/WHOIS/HTML 报告
-test_phase7.py          8/8  bulk/notify/watcher     ★
-test_edge.py           13/13 边界
-test_concurrency.py     7/7  并发 + 隔离
+test_phase1.py          基础
+test_phase2.py          集成 + 端到端(需网络)
+test_phase3.py          关联/监控/调度/TUI/风险
+test_phase4.py          AI 集成 + 24 bug regression
+test_phase5.py          dirscan/nuclei/github/MCP
+test_phase6.py          DNS/WHOIS/HTML 报告
+test_phase7.py          bulk/notify/watcher           ★
+test_fixes.py           外部审查确认项回归             ★ v0.7.8
+test_capabilities.py    能力包 109 检查(爬虫/TLS/接管/暴露) ★ v0.7.9
+test_resources.py       档位/看门狗/pragma/robots/品牌  ★ v0.7.9
+test_arl_01.py          源失败三态语义                 ★ v0.7.10
+test_arl_02.py          取消/并发契约                  ★ v0.7.10
+test_arl_03.py          watch 配置持久化               ★ v0.7.10
+test_arl_04.py          逐轮观测日志/watch 归因        ★ v0.7.10
+test_arl_05.py          关联身份/生命周期/迁移         ★ v0.7.10
+test_edge.py            边界
+test_concurrency.py     并发 + 隔离
 
-bug audit history: 12 + 12 + 7 + 8 = 39 真 bug,全部修
+17 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
 ```
 
 ## Roadmap (2026-09 调研结论)

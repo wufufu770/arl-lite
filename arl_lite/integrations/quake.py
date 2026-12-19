@@ -30,6 +30,21 @@ DEFAULT_TIMEOUT = 30
 DEFAULT_SIZE = 100  # 每页
 
 
+def _norm_host(value: str, domain: str) -> str | None:
+    """quake http.host / domain 字段 → 纯域名(去端口),非法/越界返回 None
+
+    与 fofa._norm_host 同款:先去端口再校验(旧顺序会把 host:port 整条丢弃)。
+    """
+    host = str(value).strip().lower()
+    if ":" in host:
+        host = host.split(":", 1)[0]
+    if not valid_hostname(host):
+        return None
+    if not host.endswith("." + domain) and host != domain:
+        return None
+    return host
+
+
 async def query_quake(
     domain: str,
     api_key: str | None = None,
@@ -103,12 +118,8 @@ async def query_quake(
         host = (chain.get("host") if isinstance(chain, dict) else None) or rec.get("domain") or ""
         if not isinstance(host, str):
             continue
-        host = host.strip().lower()
-        if not valid_hostname(host):
-            continue
-        # 去掉端口
-        host = host.split(":")[0]
-        if not host.endswith("." + domain) and host != domain:
+        host = _norm_host(host, domain)
+        if host is None:
             continue
         if host in seen:
             continue

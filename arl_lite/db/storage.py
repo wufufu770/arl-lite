@@ -111,7 +111,10 @@ class Storage:
         rows = storage.query("domains", filter="source='crtsh'")
     """
 
-    def __init__(self, workspace: str = "default", workspace_root: Path | None = None):
+    def __init__(self, workspace: str = "default", workspace_root: Path | None = None,
+                 tuning: dict | None = None):
+        """tuning: 资源档位参数 {"cache_kb": int, "mmap_mb": int}
+        (来自 profiles.ResourceProfile.storage_tuning();None = 现行默认)"""
         # 拒绝路径穿越 / 绝对路径
         if not workspace or not workspace.strip():
             raise ValueError("workspace name must not be empty")
@@ -141,18 +144,75 @@ class Storage:
                 pass
             raise ValueError(f"workspace path escapes workspace_root: {workspace!r}")
         self.db_path = self.workspace_dir / "data.db"
+        # 资源档位(profiles.ResourceProfile.storage_tuning());缺失项用现行默认
+        tuning = tuning or {}
+        self._tuning_cache_kb = int(tuning.get("cache_kb", 2000))
+        self._tuning_mmap_mb = int(tuning.get("mmap_mb", 64))
         self._local = threading.local()  # 每线程一条复用连接
         self._init_schema()
         self._init_default_workspace()
 
+    # 进程级 schema 锁:同进程多线程对同一新库并发 Storage() 时串行化
+    # 首次建表(否则 CREATE VIRTUAL TABLE / CREATE TRIGGER 互相踩踏)
+    _SCHEMA_LOCK = threading.Lock()
+
     def _init_schema(self) -> None:
-        """初始化 schema"""
+        """初始化 schema(已初始化的库直接跳过,不再重放全量 DDL)"""
         if not DEFAULT_SCHEMA.exists():
             raise FileNotFoundError(f"schema.sql not found: {DEFAULT_SCHEMA}")
         schema_sql = DEFAULT_SCHEMA.read_text(encoding="utf-8")
-        with self._conn() as conn:
-            conn.executescript(schema_sql)
-            log.debug(f"schema initialized at {self.db_path}")
+        # 全路径持锁:既串行化同进程多线程对同一新库的首次建表
+        # (否则 CREATE VIRTUAL TABLE 互相踩踏 "vtable constructor failed"),
+        # 也串行化触发器迁移(否则多线程同时看到旧触发器同时 DROP+CREATE
+        # 撞 "trigger already exists")。锁内开销是一次 sqlite_master 探测。
+        with self._SCHEMA_LOCK:
+            with self._conn() as conn:
+                tables = {r["name"] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('workspaces', 'correlation_history')"
+                ).fetchall()}
+                if "workspaces" in tables:
+                    if "correlation_history" not in tables:
+                        # ARL-05 之前的老库:缺新表则补一次全量回放
+                        # (schema.sql 全 IF NOT EXISTS,幂等;之后走快速路径)
+                        conn.executescript(schema_sql)
+                    # 库已存在:只做"全量 UPDATE 触发器 → UPDATE OF 收窄版"
+                    # 的一次性迁移(判定依据是触发器定义文本,天然幂等)
+                    self._migrate_fts_update_triggers(conn)
+                    log.debug(f"schema already initialized at {self.db_path}")
+                    return
+                conn.executescript(schema_sql)
+                log.debug(f"schema initialized at {self.db_path}")
+
+    def _migrate_fts_update_triggers(self, conn) -> None:
+        """老库的 FTS UPDATE 触发器收窄为 UPDATE OF(按需,幂等)"""
+        rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+            "AND name IN ('sites_au', 'domains_au', 'findings_au')"
+        ).fetchall()
+        if not rows:
+            return  # 新库由 schema.sql 直接建收窄版
+        if all("UPDATE OF" in (r["sql"] or "") for r in rows):
+            return  # 已是收窄版
+        migrated = []
+        for name, ddl in (
+            ("sites_au",
+             "CREATE TRIGGER sites_au AFTER UPDATE OF url, title, tech ON sites BEGIN "
+             "INSERT INTO sites_fts(sites_fts, rowid, url, title, tech) VALUES ('delete', old.id, old.url, old.title, old.tech); "
+             "INSERT INTO sites_fts(rowid, url, title, tech) VALUES (new.id, new.url, new.title, new.tech); END"),
+            ("domains_au",
+             "CREATE TRIGGER domains_au AFTER UPDATE OF domain ON domains BEGIN "
+             "INSERT INTO domains_fts(domains_fts, rowid, domain) VALUES ('delete', old.id, old.domain); "
+             "INSERT INTO domains_fts(rowid, domain) VALUES (new.id, new.domain); END"),
+            ("findings_au",
+             "CREATE TRIGGER findings_au AFTER UPDATE OF title, description, target, cve ON findings BEGIN "
+             "INSERT INTO findings_fts(findings_fts, rowid, title, description, target, cve) VALUES ('delete', old.id, old.title, old.description, old.target, old.cve); "
+             "INSERT INTO findings_fts(rowid, title, description, target, cve) VALUES (new.id, new.title, new.description, new.target, new.cve); END"),
+        ):
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute(ddl)
+            migrated.append(name)
+        log.info(f"migrated FTS UPDATE triggers to UPDATE OF form: {migrated}")
 
     def _init_default_workspace(self) -> None:
         """确保当前 workspace 存在"""
@@ -185,8 +245,7 @@ class Storage:
             "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='correlations'"
         ).fetchall()
         idx_names = {r["name"] for r in idx}
-        if any("correlations_uniq" in n for n in idx_names):
-            return  # 已经有 unique index
+        has_unique_index = any("correlations_uniq" in n for n in idx_names)
 
         # 1. 补缺列(从 v0.2 → v0.3)
         cur_cols = {row["name"] for row in conn.execute("PRAGMA table_info(correlations)").fetchall()}
@@ -198,14 +257,39 @@ class Storage:
             "advice": "ALTER TABLE correlations ADD COLUMN advice TEXT",
             "tags": "ALTER TABLE correlations ADD COLUMN tags TEXT",
             "rule_description": "ALTER TABLE correlations ADD COLUMN rule_description TEXT",
+            "matched_assets": "ALTER TABLE correlations ADD COLUMN matched_assets TEXT",
+            "matched_count": "ALTER TABLE correlations ADD COLUMN matched_count INTEGER DEFAULT 0",
+            "evidence": "ALTER TABLE correlations ADD COLUMN evidence TEXT",
         }
         for col, sql in needed.items():
             if col not in cur_cols:
-                try:
-                    conn.execute(sql)
-                    log.info(f"migrated: correlations ADD COLUMN {col}")
-                except Exception as e:
-                    log.warning(f"failed to add column {col}: {e}")
+                conn.execute(sql)
+                log.info(f"migrated: correlations ADD COLUMN {col}")
+
+        # Run even when the old UNIQUE index already exists. Keep surviving
+        # legacy evidence active until a complete reevaluation can resolve it.
+        lifecycle_columns = {
+            "status": "ALTER TABLE correlations ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'resolved'))",
+            "evaluated_run": "ALTER TABLE correlations ADD COLUMN evaluated_run TEXT",
+            "resolved_run": "ALTER TABLE correlations ADD COLUMN resolved_run TEXT",
+            "resolved_at": "ALTER TABLE correlations ADD COLUMN resolved_at TIMESTAMP",
+        }
+        needs_archive = "status" not in cur_cols
+        for column, sql in lifecycle_columns.items():
+            if column not in cur_cols:
+                conn.execute(sql)
+        if needs_archive:
+            for row in conn.execute("SELECT * FROM correlations").fetchall():
+                conn.execute(
+                    """INSERT OR IGNORE INTO correlation_history
+                       (workspace_id, rule_name, target, evaluated_run, status, snapshot, recorded_at)
+                       VALUES (?, ?, ?, ?, 'active', ?, ?)""",
+                    (row["workspace_id"], row["rule_name"], row["target"],
+                     f"legacy-{row['id']}", json.dumps(dict(row), ensure_ascii=False),
+                     datetime.utcnow().isoformat()),
+                )
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_correlations_ws_status
+                        ON correlations(workspace_id, status, rule_name)""")
 
         # 1b. sites 表补 server 列(关联分析 istio_no_auth 规则需要)
         site_cols = {row["name"] for row in conn.execute("PRAGMA table_info(sites)").fetchall()}
@@ -216,7 +300,10 @@ class Storage:
             except Exception as e:
                 log.warning(f"failed to add sites.server: {e}")
 
-        # 2. 删重复(保留 id 最大的)— 现在 target 列存在了
+        if has_unique_index:
+            return
+
+        # 2. Legacy duplicates are archived above before keeping the latest row.
         try:
             conn.execute("""
                 DELETE FROM correlations
@@ -239,11 +326,16 @@ class Storage:
             log.warning(f"failed to add UNIQUE index: {e}")
 
     @contextmanager
-    def _conn(self):
+    def _conn(self, sql_budget: float | None = None):
         """获取连接(线程内复用,自动 commit/rollback)
 
+        sql_budget: 本次操作的 SQL 执行预算秒数(给规则引擎收紧用)。
+        None = 默认预算。必须在进入上下文时一并设置——旧写法是调用方
+        先设 deadline 再进 _conn(),会被这里的无条件刷新覆盖回去,
+        5s 预算形同虚设(实测跑满 120s 才被打断)。
+
         每线程一条复用连接(sqlite3 默认禁止跨线程共用),避免逐行重连+重设
-        PRAGMA 的开销。三个安全阀:
+        PRAGMA 的开销。四个安全阀:
         1. busy timeout 30s:另一进程持写锁(如 bulk_insert 长事务)时等待
            而不是 5s 就抛 "database is locked" 丢数据
         2. 常驻 progress handler(默认 120s 预算,每次操作刷新):挡住
@@ -252,6 +344,8 @@ class Storage:
         3. 连接身份校验:workspace 目录被删除后(rmtree 不受打开的 fd 影响),
            缓存连接会写进已删除 inode 造成"数据成功入库但消失"——每次操作
            前比对 (st_dev, st_ino),不一致立即重建
+        4. WAL + NORMAL 同步 + 小页缓存(2MB) + mmap:2GB 内存机器的
+           吞吐/内存折中(见 _conn 建连 PRAGMA)
         """
         conn = getattr(self._local, "conn", None)
         if conn is not None and not self._conn_is_current(conn):
@@ -268,6 +362,15 @@ class Storage:
             conn.execute("PRAGMA journal_mode = WAL")  # 提升并发
             # WAL 下 NORMAL 不会比 FULL 更容易损坏,只牺牲断电时最后一批事务
             conn.execute("PRAGMA synchronous = NORMAL")
+            # 页缓存按档位(负数=KB):default 2MB / vps 2MB / edge 512KB
+            conn.execute(f"PRAGMA cache_size = -{self._tuning_cache_kb}")
+            # 临时表/排序走内存(sorter 不落盘);排序集大时 SQLite 会自行
+            # 超出上限回落文件,不会 OOM
+            conn.execute("PRAGMA temp_store = MEMORY")
+            # mmap 只计虚拟地址空间,RSS 只随实际触碰的页增长;edge 档关掉
+            # (mmap 页与页缓存双计 RSS,小内存机器不划算),其余档 16/64MB
+            mmap_bytes = self._tuning_mmap_mb * 1024 * 1024
+            conn.execute(f"PRAGMA mmap_size = {mmap_bytes}")
             self._local.deadline = 0.0
             conn.set_progress_handler(
                 lambda: 1 if time.monotonic() > self._local.deadline else 0, 10000)
@@ -277,8 +380,10 @@ class Storage:
             except OSError:
                 self._local.conn_identity = None
             self._local.conn = conn
-        # 每次操作刷新预算(规则 SQL 用 _guarded_fetchall 临时收紧到 5s)
-        self._local.deadline = time.monotonic() + _SQL_DEFAULT_BUDGET_SECONDS
+        # 每次操作刷新预算(规则 SQL 经 _conn(sql_budget=...) 收紧)
+        self._local.deadline = time.monotonic() + (
+            sql_budget if sql_budget is not None else _SQL_DEFAULT_BUDGET_SECONDS
+        )
         try:
             yield conn
             conn.commit()
@@ -496,7 +601,7 @@ class Storage:
     # =========================
 
     # 各表允许被重扫刷新的业务字段。
-    # TEXT 类:新值为空则保留旧值(COALESCE(NULLIF(...)));
+    # TEXT: None is unknown (preserve); "" is an observed empty value (clear).
     # PLAIN 类:直接取新值(端口状态/服务这类"变了就是要变")。
     _MUTABLE_TEXT: dict[str, tuple[str, ...]] = {
         "domains": ("resolved_ip",),
@@ -550,23 +655,80 @@ class Storage:
             if k in plain_cols:
                 sets.append(f"{k} = excluded.{k}")
             elif k in text_cols:
-                sets.append(f"{k} = COALESCE(NULLIF(excluded.{k}, ''), {k})")
+                sets.append(f"{k} = COALESCE(excluded.{k}, {k})")
         update_clause = ", ".join(sets)
 
+        # ARL-04:预 SELECT 拿 before 行做逐字段 diff + 观测日志
+        # (RETURNING 单语句快路径拿不到写前值,与 diff/观测不兼容,已移除)
         with self._conn() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                f"SELECT 1 FROM {table} WHERE hash = ?", (asset_hash,)
+                f"SELECT * FROM {table} WHERE workspace_id = ? AND hash = ?", (workspace_id, asset_hash)
             ).fetchone()
             conn.execute(
                 f"""INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})
                     ON CONFLICT(workspace_id, hash) DO UPDATE SET {update_clause}""",
                 values
             )
+            after = dict(conn.execute(f"SELECT * FROM {table} WHERE workspace_id = ? AND hash = ?",
+                                      (workspace_id, asset_hash)).fetchone())
+            asset_type = {"domains": "domain", "hosts": "host", "ports": "port",
+                          "sites": "site", "findings": "finding"}[table]
+            observation_status = "ABSENT" if table == "ports" and fields.get("state") == "closed" else "PRESENT"
+            self._observe(conn, task_id, asset_type, asset_hash, module, observation_status,
+                          {**after, **fields, "task_id": task_id, "module": module}, now)
+            before = dict(existing) if existing else None
+            diff = {k: {"before": before.get(k), "after": after.get(k)}
+                    for k in (*text_cols, *plain_cols)
+                    if before is not None and before.get(k) != after.get(k)}
+            if (before is None and observation_status == "PRESENT") or diff:
+                conn.execute("""INSERT INTO asset_changes
+                    (workspace_id, asset_hash, asset_type, change_type, before_value,
+                     after_value, diff, detected_at, detected_by_task_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (workspace_id, asset_hash, asset_type,
+                     "DISAPPEARED" if before and table == "ports" and before.get("state") == "open" and after.get("state") == "closed"
+                     else "REAPPEARED" if before and table == "ports" and before.get("state") == "closed" and after.get("state") == "open"
+                     else "NEW_ASSET" if before is None else "FIELDS_CHANGED",
+                     json.dumps(before, default=str) if before is not None else None,
+                     json.dumps(after, default=str), json.dumps(diff, default=str), now, task_id))
             if existing:
                 log.debug(f"upsert: {table} hash={asset_hash} first_seen kept, refreshed")
                 return False
             log.debug(f"upsert: {table} hash={asset_hash} (new insert)")
             return True
+
+    def _observe(self, conn, task_id, asset_type, asset_hash, source, status, payload, now):
+        conn.execute("""INSERT INTO asset_observations
+            (workspace_id, task_id, asset_type, asset_hash, source, status, payload, observed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workspace_id, task_id, asset_type, asset_hash, source)
+            DO UPDATE SET status=excluded.status, payload=excluded.payload, observed_at=excluded.observed_at""",
+            (self.workspace_id, task_id, asset_type, asset_hash, source, status,
+             json.dumps(payload, default=str), now))
+
+    def get_run_observations(self, task_id: int) -> list[dict]:
+        with self._conn() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM asset_observations WHERE workspace_id=? AND task_id=? ORDER BY id",
+                (self.workspace_id, task_id))]
+
+    def record_port_unknown(self, task_id: int, host: str, port: int, source: str, reason: str) -> None:
+        """A failed/filtered probe is an observation, never a closed-port fact."""
+        now = datetime.utcnow().isoformat()
+        with self._conn() as conn:
+            if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND workspace_id=?",
+                                (task_id, self.workspace_id)).fetchone():
+                raise ValueError("observation task must belong to workspace")
+            self._observe(conn, task_id, "port", compute_hash(str(self.workspace_id), f"{host}:{port}"),
+                          source, "UNKNOWN", {"host": host, "port": port, "reason": reason}, now)
+
+    def get_run_changes(self, task_id: int) -> list[dict]:
+        with self._conn() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM asset_changes WHERE workspace_id=? AND detected_by_task_id=? ORDER BY id",
+                (self.workspace_id, task_id))]
 
     # ---------- 批量入库(Phase 7 性能优化)----------
 
@@ -585,6 +747,13 @@ class Storage:
 
         Returns:
             dict {"inserted": N, "skipped": M, "errors": [...]}
+
+        语义变化(executemany 快路径):
+        - "ignore" 模式用 INSERT OR IGNORE:NOT NULL 缺失在预校验阶段报错;
+          FK/CHECK 违规行不再逐行报错而是计入 skipped(批量语句无法按行
+          区分冲突类型——需要严格区分时用单行 add_* API)
+        - 同形状行(同一模块产出的典型情况)合并为一次 executemany,
+          5000 行从 ~5000 次 execute 降到 ~10 次
         """
         # 防御:table 白名单
         ALLOWED_TABLES = {"domains", "hosts", "ports", "sites", "findings", "correlations"}
@@ -607,7 +776,6 @@ class Storage:
         }
         if table == "ports":
             COLUMN_ALIAS["host"] = "ip"  # ports 用 ip,不是 host
-        TABLES_WITH_MODULE = {"domains", "hosts", "ports", "sites", "findings"}
 
         with self._conn() as conn:
             # 列名白名单:只接受表里真实存在的列(防列名注入/拼写错静默丢列)。
@@ -621,95 +789,137 @@ class Storage:
                 "findings": "PRAGMA table_info(findings)",
                 "correlations": "PRAGMA table_info(correlations)",
             }
-            valid_cols = {r["name"] for r in conn.execute(_PRAGMA_BY_TABLE[table]).fetchall()}
-            # 分批提交:单事务持写锁过长会让其他进程撞 "database is locked"
-            BATCH = 500
-            # 一次事务内全部 execute,大幅提升吞吐
+            table_info = conn.execute(_PRAGMA_BY_TABLE[table]).fetchall()
+            valid_cols = {r["name"] for r in table_info}
+            # NOT NULL 且无默认且非主键的列(executemany 快路径无法按行拿到
+            # IntegrityError,这些列的缺失在预校验阶段就地报错)
+            required_cols = {
+                r["name"] for r in table_info
+                if r["notnull"] and r["dflt_value"] is None and r["pk"] == 0
+            }
+            has_hash = "hash" in valid_cols
+            ts_cols = [c for c in ("discovered_at", "last_seen", "first_seen", "detected_at")
+                       if c in valid_cols]
+
+            # ---------- Phase A:逐行预校验/补齐,按列形状分组 ----------
+            # (试过按行键形状缓存 alias/unknown/列序判定,实测零收益:
+            # 100k 全量 27.62s vs 27.49s、热表 10k 4.58s vs 4.50s——
+            # 真实瓶颈是 commit fsync 与 FTS 触发器(≈3x,hosts 21k 行/s
+            # vs domains 7.1k 行/s),Phase A 占比被 profiler 放大了。
+            # 复杂度无收益即回退,保持朴素逐行)
+            groups: dict[tuple, list[tuple]] = {}  # cols tuple → value tuples
             for i, row in enumerate(rows):
-                if i and i % BATCH == 0:
-                    conn.commit()
                 # 关键:每行独立 dict,避免累积 mutation
                 row = dict(row)
-                try:
-                    # 应用列名 alias:source → module, ports.host → ports.ip
-                    for old, new in COLUMN_ALIAS.items():
-                        if old in row and new not in row:
-                            row[new] = row.pop(old)
-                    unknown = set(row.keys()) - valid_cols
-                    if unknown:
-                        errors.append(f"row {i}: unknown columns {sorted(unknown)} (valid: {sorted(valid_cols)})")
-                        continue
-                    # 自动填工作空间 + 时间戳(只补该表实际存在的列——
-                    # correlations 用 detected_at 且无 hash 列,旧逻辑
-                    # 无条件补 discovered_at/first_seen 导致 bulk_insert
-                    # 对该表恒失败)
-                    row.setdefault("workspace_id", self.workspace_id)
-                    for ts_col in ("discovered_at", "last_seen", "first_seen", "detected_at"):
-                        if ts_col in valid_cols:
-                            row.setdefault(ts_col, now)
-                    if "hash" in valid_cols and "hash" not in row:
-                        # 自动用表典型 unique key 算 hash
-                        # 注意:列名 alias 已生效,ports 表此时键是 ip(不是 host)
-                        if table == "findings":
-                            unique = f"{row.get('target', '')}|{row.get('finding_type', '')}|{row.get('title', '')}"
-                        elif table == "ports":
-                            unique = f"{row.get('ip', '')}:{row.get('port', '')}"
-                        elif table == "sites":
-                            unique = row.get("url", "")
-                        elif table == "correlations":
-                            unique = f"{row.get('rule_name', '')}|{row.get('target', '')}"
-                        else:
-                            unique = row.get("host") or row.get("domain") or row.get("name") or str(i)
-                        row["hash"] = compute_hash(str(self.workspace_id), unique)
+                # 应用列名 alias:source → module, ports.host → ports.ip
+                for old, new in COLUMN_ALIAS.items():
+                    if old in row and new not in row:
+                        row[new] = row.pop(old)
+                unknown = set(row.keys()) - valid_cols
+                if unknown:
+                    errors.append(f"row {i}: unknown columns {sorted(unknown)} (valid: {sorted(valid_cols)})")
+                    if len(errors) > 10:
+                        errors.append("... truncated")
+                        break
+                    continue
+                # 自动填工作空间 + 时间戳(只补该表实际存在的列——
+                # correlations 用 detected_at 且无 hash 列,旧逻辑
+                # 无条件补 discovered_at/first_seen 导致 bulk_insert
+                # 对该表恒失败)
+                row.setdefault("workspace_id", self.workspace_id)
+                for ts_col in ts_cols:
+                    row.setdefault(ts_col, now)
+                if has_hash and "hash" not in row:
+                    # 自动用表典型 unique key 算 hash
+                    # 注意:列名 alias 已生效,ports 表此时键是 ip(不是 host)
+                    if table == "findings":
+                        unique = f"{row.get('target', '')}|{row.get('finding_type', '')}|{row.get('title', '')}"
+                    elif table == "ports":
+                        unique = f"{row.get('ip', '')}:{row.get('port', '')}"
+                    elif table == "sites":
+                        unique = row.get("url", "")
+                    elif table == "correlations":
+                        unique = f"{row.get('rule_name', '')}|{row.get('target', '')}"
+                    else:
+                        unique = row.get("host") or row.get("domain") or row.get("name") or str(i)
+                    row["hash"] = compute_hash(str(self.workspace_id), unique)
+                missing = [c for c in required_cols if row.get(c) is None]
+                if missing:
+                    errors.append(f"row {i}: NOT NULL columns missing: {missing}")
+                    if len(errors) > 10:
+                        errors.append("... truncated")
+                        break
+                    continue
+                cols = tuple(sorted(row.keys()))
+                groups.setdefault(cols, []).append(tuple(row[c] for c in cols))
 
-                    if on_conflict == "ignore":
-                        cols = list(row.keys())
-                        placeholders = ", ".join(["?"] * len(cols))
-                        col_str = ", ".join(cols)
-                        try:
-                            cur = conn.execute(
-                                f"INSERT INTO {table} ({col_str}) VALUES ({placeholders})",
-                                list(row.values()),
-                            )
-                            inserted += 1
-                        except sqlite3.IntegrityError as e:
-                            msg = str(e).lower()
-                            if "unique" in msg or "conflict" in msg:
-                                # UNIQUE 冲突 = 重复,跳过
-                                skipped += 1
-                            else:
-                                # 其他约束(NOT NULL / FK / CHECK) = 真错
-                                errors.append(f"row {i}: {type(e).__name__}: {e}")
+            # ---------- Phase B:按组 executemany(5000 行一提交)----------
+            # 分批提交防单事务长期持写锁;批大小 500→5000:fsync 慢的机器
+            # (实测 0.29s/commit,占 bulk 总耗时 ~67%)提交过频反成主瓶颈。
+            # 5000 行/事务内存依旧毫不足道,单进程使用场景无并发写者,
+            # WAL 模式下读者也不被阻塞
+            BATCH = 5000
+            for cols, group in groups.items():
+                col_str = ", ".join(cols)
+                placeholders = ", ".join(["?"] * len(cols))
+                if on_conflict == "ignore":
+                    sql = f"INSERT OR IGNORE INTO {table} ({col_str}) VALUES ({placeholders})"
+                elif on_conflict == "replace":
+                    sql = f"INSERT OR REPLACE INTO {table} ({col_str}) VALUES ({placeholders})"
+                else:  # update_ts
+                    # UNIQUE 约束是复合的 (workspace_id, hash);last_seen 取
+                    # excluded(行自带值,未提供时预校验阶段已补 now)
+                    sql = (f"INSERT INTO {table} ({col_str}) VALUES ({placeholders}) "
+                           f"ON CONFLICT(workspace_id, hash) DO UPDATE SET last_seen = excluded.last_seen")
+                for start in range(0, len(group), BATCH):
+                    chunk = group[start:start + BATCH]
+                    # 预算按批续期:_conn() 的 120s 预算管"单批卡死",
+                    # 不管整个 bulk 的总时长——边缘设备(1 核 + 小页缓存)
+                    # 10 万行远超 120s,不续期会被 progress handler
+                    # 中途 SQLITE_INTERRUPT 掉(128MB 压测实锤)
+                    self._local.deadline = time.monotonic() + _SQL_DEFAULT_BUDGET_SECONDS
+                    # 计数用 executemany 的 cur.rowcount:底层 sqlite3_changes()
+                    # 天然不含触发器写入(FTS 影子表不计),INSERT OR IGNORE
+                    # 只数真插入行,跨迭代累加。旧实现 before/after COUNT(*)
+                    # 差值每批扫两遍 workspace 索引——覆盖索引让它不是全表扫,
+                    # 但仍是 O(n²/B):插 1 万行进 10 万行表要 9.7s(1027 行/s,
+                    # 128MB 压测实测),换 rowcount 后计数 O(1)
+                    try:
+                        cur = conn.executemany(sql, chunk)
+                        conn.commit()
+                        if on_conflict == "ignore":
+                            got = cur.rowcount
+                            inserted += got
+                            skipped += len(chunk) - got
+                        else:
+                            inserted += len(chunk)
+                    except sqlite3.Error:
+                        # 批内混入个别脏行(SQLite 中止整条 executemany):
+                        # 回退逐行执行,定位脏行、保住其余数据
+                        for j, vals in enumerate(chunk):
+                            try:
+                                cur = conn.execute(sql, vals)
+                                if on_conflict == "ignore":
+                                    if cur.rowcount > 0:
+                                        inserted += 1
+                                    else:
+                                        skipped += 1
+                                else:
+                                    inserted += 1
+                            except sqlite3.IntegrityError as e:
+                                msg = str(e).lower()
+                                if on_conflict == "ignore" and ("unique" in msg or "conflict" in msg):
+                                    skipped += 1
+                                else:
+                                    errors.append(f"row {start + j}: {type(e).__name__}: {e}")
+                                    if len(errors) > 10:
+                                        break
+                            except Exception as e:
+                                errors.append(f"row {start + j}: {type(e).__name__}: {e}")
                                 if len(errors) > 10:
                                     errors.append("... truncated")
                                     break
-                    elif on_conflict == "replace":
-                        cols = list(row.keys())
-                        placeholders = ", ".join(["?"] * len(cols))
-                        col_str = ", ".join(cols)
-                        conn.execute(
-                            f"INSERT OR REPLACE INTO {table} ({col_str}) VALUES ({placeholders})",
-                            list(row.values()),
-                        )
-                        inserted += 1
-                    elif on_conflict == "update_ts":
-                        cols = list(row.keys())
-                        placeholders = ", ".join(["?"] * len(cols))
-                        col_str = ", ".join(cols)
-                        cur = conn.execute(
-                            f"INSERT INTO {table} ({col_str}) VALUES ({placeholders}) "
-                            f"ON CONFLICT(hash) DO UPDATE SET last_seen = ?",
-                            list(row.values()) + [now],
-                        )
-                        if cur.rowcount > 0:
-                            inserted += 1
-                        else:
-                            skipped += 1
-                except Exception as e:
-                    errors.append(f"row {i}: {type(e).__name__}: {e}")
-                    if len(errors) > 10:  # 限 10 条
-                        errors.append("... truncated")
-                        break
+                        conn.commit()
         return {"inserted": inserted, "skipped": skipped, "errors": errors}
 
     # ---------- Domain ----------
@@ -980,6 +1190,23 @@ class Storage:
                 (task_id, workspace_id, source_name, source_type, int(ok), int(enabled),
                  found_count, duration_seconds, error_type, error_message, now, now)
             )
+            if not ok:
+                # Only the same target/source's previous observations belong
+                # to this failed run. Partial PRESENT rows remain present.
+                observation_source = "builtin" if source_name == "nuclei-fallback" else source_name
+                rows = conn.execute("""SELECT DISTINCT o.asset_type, o.asset_hash
+                    FROM asset_observations o JOIN tasks previous ON previous.id=o.task_id
+                    JOIN tasks current ON current.id=? AND current.workspace_id=o.workspace_id
+                    WHERE o.workspace_id=? AND previous.target=current.target AND o.source=?
+                    AND NOT EXISTS (SELECT 1 FROM asset_observations current_o
+                        WHERE current_o.workspace_id=o.workspace_id AND current_o.task_id=?
+                        AND current_o.asset_hash=o.asset_hash AND current_o.asset_type=o.asset_type
+                        AND current_o.source=o.source)""",
+                    (task_id, workspace_id, observation_source, task_id)).fetchall()
+                for row in rows:
+                    self._observe(conn, task_id, row["asset_type"], row["asset_hash"],
+                                  observation_source, "UNKNOWN",
+                                  {"error": error_message, "error_type": error_type}, now)
 
     # =========================
     # 查询
@@ -1000,8 +1227,8 @@ class Storage:
             limit: 最大行数
         """
         ALLOWED = {"domains", "hosts", "ports", "sites", "findings",
-                   "tasks", "source_status", "correlations", "asset_changes",
-                   "workspaces", "monitors", "schedules"}
+                   "tasks", "source_status", "correlations", "correlation_history", "asset_changes",
+                   "workspaces", "monitors", "schedules", "asset_observations"}
         if table not in ALLOWED:
             raise ValueError(f"table '{table}' not in whitelist: {sorted(ALLOWED)}")
 

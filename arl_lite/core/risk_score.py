@@ -43,7 +43,7 @@ def _score_to_level(score: int) -> str:
 
 def compute_asset_risks(storage) -> list[AssetRisk]:
     """从 correlations 表计算每个 asset 的风险评分"""
-    rows = storage.query("correlations", limit=10000)
+    rows = storage.query("correlations", filter_sql="status = 'active'", limit=10000)
     if not rows:
         return []
 
@@ -58,6 +58,12 @@ def compute_asset_risks(storage) -> list[AssetRisk]:
     for r in rows:
         target = r.get("target", "")
         if not target:
+            continue
+        # workspace 级聚合命中(identity=workspace / aggregate 伪目标):
+        # 反映的是整个 workspace 的风险,不是单个资产——保留在
+        # risk_summary 计数里,但不混进逐资产 top 榜(实测反馈:容易被
+        # 误读成一台叫 workspace@workspace 的"资产")
+        if r.get("target_type") == "aggregate" or target.startswith("workspace@"):
             continue
         entry = by_target[target]
         entry["target_type"] = r.get("target_type", "other")
@@ -95,7 +101,7 @@ def compute_asset_risks(storage) -> list[AssetRisk]:
 
 def risk_summary(storage) -> dict:
     """workspace 整体风险概览"""
-    rows = storage.query("correlations", limit=10000)
+    rows = storage.query("correlations", filter_sql="status = 'active'", limit=10000)
     by_level = {"low": 0, "medium": 0, "high": 0, "critical": 0}
     for r in rows:
         score = r.get("risk", 0) or 0
