@@ -17,6 +17,7 @@ import asyncio
 import functools
 import json
 import logging
+import os
 import shlex
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -46,6 +47,25 @@ _POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nuclei")
 # 关闭 OOB 外呼(不依赖外部 interactsh 服务,也避免未验证 OOB 噪声)
 NUCLEI_RATE_LIMIT = 20
 NUCLEI_CONCURRENCY = 10
+
+
+def _rate_limit() -> int:
+    """-rl 可经环境变量覆盖(低配机器/严格 WAF 场景;四轮实测反馈曾靠
+    本地补丁改此值,现与 ARL_NUCLEI_TEMPLATES 同一约定:env 可覆盖默认)"""
+    try:
+        return max(1, int(os.environ.get("ARL_NUCLEI_RATE_LIMIT",
+                                         NUCLEI_RATE_LIMIT)))
+    except (TypeError, ValueError):
+        return NUCLEI_RATE_LIMIT
+
+
+def _concurrency() -> int:
+    """-c 同上,ARL_NUCLEI_CONCURRENCY 可覆盖"""
+    try:
+        return max(1, int(os.environ.get("ARL_NUCLEI_CONCURRENCY",
+                                         NUCLEI_CONCURRENCY)))
+    except (TypeError, ValueError):
+        return NUCLEI_CONCURRENCY
 
 
 def run_nuclei(
@@ -79,8 +99,8 @@ def run_nuclei(
         "-j",
         "-silent",
         "-disable-update-check",
-        "-rl", str(NUCLEI_RATE_LIMIT),
-        "-c", str(NUCLEI_CONCURRENCY),
+        "-rl", str(_rate_limit()),
+        "-c", str(_concurrency()),
         "-no-interactsh",
     ]
     if tags:

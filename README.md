@@ -2,7 +2,7 @@
 
 > **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Version](https://img.shields.io/badge/version-0.7.14-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.15-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
@@ -37,7 +37,7 @@ ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察�
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.14)
+## 架构 (v0.7.15)
 
 ```
 arl-lite (Litehouse 轻灯塔)
@@ -395,6 +395,36 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.15:第四轮实测修复(3 项,v0.7.14 状态清单)
+
+- **httpx 部分成功不再标源失败(修单源 exit 1)**:8443 黑洞端口超时会
+  把"已探到 3 站点"的源标 FAILED,单 httpx 模块运行 exit 1。改为传输层
+  不可达 = UNKNOWN 观测(`asset_observations`,与 portscan unknown 端口
+  同口径)+ metadata `unreachable` 清单;有站点 = 成功源、errors 空 →
+  任务 DONE/exit 0;全败才如实标失败(ARL-01 语义保留)。注:黑洞端口
+  墙钟仍 ≈ 单次 timeout(v0.7.14 已裁到 ~10s,黑洞等不来响应是物理事实,
+  本轮修的是"超时 ≠ 失败"的口径)
+- **dirscan sites 表噪声清理**:findings 已滤但 sites 表仍存 405/401
+  (pay.szlcsc.com 实测 3 条同尺寸 200 + 1 条 401)。改为:① sites 只存
+  2xx/3xx 真实可达内容——405(WAF 方法噪声)不入库不出 finding,
+  401/403 保留 "Path protected" info finding(可见性在 findings,不在
+  sites);② 模板组过滤:≥3 条不同路径同一归一化指纹 = 同一张模板页,
+  整组过滤(catch-all 基线漏网的兜底;同一文档多路径对侦察零增量),
+  metadata 记 `template_group_filtered`/`sites_added`
+- **nuclei 限速 env 覆盖**:`ARL_NUCLEI_RATE_LIMIT`/`ARL_NUCLEI_CONCURRENCY`
+  可覆盖 -rl/-c 默认值(20/10;非法值回默认,0/负数钳到 1),与
+  ARL_NUCLEI_TEMPLATES 同一约定——测试机不再需要本地补丁
+
+**流式关联 10 万级取证**(一次性验证,不进套件):bulk_insert 100,000 行
+12.9s,纯聚合规则流式评估 6.2s,`matched_count=100000`,规则成功——
+v0.7.13 的 10,000 行上限对纯 count_min 规则确认彻底解除(带逐行过滤的
+聚合规则保留显式失败语义不变)。
+
+回归:tests/test_v07_15.py(12 checks,全离线:本地 live/黑洞双端口、
+monkeypatch)。外部依赖项(whois/crt.sh 限流与 502、凭证类 fofa/otx/
+quake/virustotal/github、14,633 全量模板、真实 AI/通知投递)不在本轮
+代码范围,见已知限制。
+
 ## v0.7.14:第三轮实测修复(4 项,v0.7.13 45 资产实测反馈)
 
 - **测试红灯 → 确定化**:test_resources.py 仍断言 `get_profile(None)` 恒等
@@ -554,7 +584,10 @@ socket/refused 端口/live HTTP 服务器)。
 - **YAML 解析器**是手写的(支持 scalar/list/literal-block),复杂 YAML 可能解析失败
 - **Nuclei fallback** 模板 22 个,不如社区 5000+ 模板,但纯 stdlib 跑得动;
   完整社区模板目录可用 `ARL_NUCLEI_TEMPLATES=/path/to/templates` 挂载
-  (config/kwargs 的 templates 参数优先)
+  (config/kwargs 的 templates 参数优先);限速可用
+  `ARL_NUCLEI_RATE_LIMIT`/`ARL_NUCLEI_CONCURRENCY` 覆盖 -rl/-c(默认 20/10)
+- **httpx 黑洞端口墙钟 ≈ 单次 timeout**:超时端口记 UNKNOWN 观测不标源
+  失败,但等不来响应的等待时间无法在客户端消除
 - **GitHub 搜索**无 token 时 60 req/h,有 token 5000 req/h
 - **AI 集成**不持久化对话历史(每次 stateless)
 - **批量入库**目前 6 表,其他表仍需逐行
@@ -580,10 +613,11 @@ test_arl_05.py          关联身份/生命周期/迁移         ★ v0.7.10
 test_v07_12.py          catch-all 基线/whois 链/scheme/TLS 降级 ★ v0.7.12
 test_v07_13.py          流式关联/归一化基线/节流/竞速/自动档   ★ v0.7.13
 test_v07_14.py          www 回退/whois 注册域回退/黑洞裁剪     ★ v0.7.14
+test_v07_15.py          httpx 观测口径/sites 噪声/nuclei env   ★ v0.7.15
 test_edge.py            边界
 test_concurrency.py     并发 + 隔离
 
-20 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
+21 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
 ```
 
 ## Roadmap (2026-09 调研结论)

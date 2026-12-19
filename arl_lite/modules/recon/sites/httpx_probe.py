@@ -34,13 +34,23 @@ class HttpxProbeModule(BaseModule):
         schemes = kwargs.get("schemes") or ["http", "https"]
 
         results = []
-        errors = []
+        unreachable: list[dict] = []
         async for site in probe(
             target, ports=ports, schemes=schemes,
             timeout=timeout, concurrency=concurrency, include_errors=True,
         ):
             if site.get("error"):
-                errors.append(f"{site['url']}: {site['error']}")
+                # 传输层不可达 = UNKNOWN 观测,不是源失败(v0.7.15 四轮实测:
+                # 8443 黑洞端口曾把"已探到 3 站点"的源标 FAILED,单源任务
+                # exit 1)。观测语义与 portscan unknown 端口一致:同源其它
+                # 端口已给出站点时,黑洞端口只降置信,不翻成败
+                unreachable.append(
+                    {"url": site["url"], "error": site["error"],
+                     "host": site.get("host"), "port": site.get("port")})
+                if site.get("host") and site.get("port"):
+                    self.storage.record_port_unknown(
+                        self.task_id, str(site["host"]), int(site["port"]),
+                        self.name, f"http probe unreachable: {site['error']}")
                 continue
             results.append(site)
             self.storage.add_site(
@@ -59,15 +69,26 @@ class HttpxProbeModule(BaseModule):
                 confidence=70 if site.get("tls_verified") in (True, None) else 30,
             )
 
+        # 部分成功 = 成功源(errors 为空 → 任务 DONE/exit 0);
+        # 全败才如实标失败(ARL-01:总失败不得伪装成空结果成功)
+        module_errors: list[str] = []
+        if not results and unreachable:
+            first = unreachable[0]
+            module_errors = [f"{first['url']}: {first['error']}"]
+
         sr = self.make_source_result(
             data=results, source=self.name, start_time=start,
-            error="; ".join(errors[:5]) if errors else None,
-            error_type="network" if errors else None,
+            error=module_errors[0] if module_errors else None,
+            error_type="network" if module_errors else None,
         )
 
         return ModuleResult(
             success=sr.ok, target=target, found=len(results),
             duration_seconds=time.time() - start,
-            sources=[sr], errors=errors,
-            metadata={"scanned_ports": ports, "schemes": schemes}
+            sources=[sr], errors=module_errors,
+            metadata={
+                "scanned_ports": ports, "schemes": schemes,
+                "unreachable": unreachable[:20],
+                "unreachable_count": len(unreachable),
+            }
         )

@@ -285,7 +285,10 @@ async def probe(
         url = f"{scheme}://{h}:{p}"
         r = await loop.run_in_executor(pool, _do_request, url, t or timeout)
         if r.get("error") and not r.get("status"):
-            return {"url": url, "error": r["error"], "status": 0}
+            # 错误行也带 host/port/scheme:模块层要按端口记 UNKNOWN 观测,
+            # 不该再从 url 反解(v0.7.15)
+            return {"url": url, "error": r["error"], "status": 0,
+                    "host": h, "port": p, "scheme": scheme}
         # HTTP 错(4xx/5xx)也算"站点存活",保留
         body = r.get("body", "")
         return {

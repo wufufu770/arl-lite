@@ -117,6 +117,27 @@ class DirscanModule(BaseModule):
             log.info(f"dirscan {target}: filtered {len(catch_all_rows)} "
                      f"catch-all template responses (baseline match)")
 
+        # 模板组过滤(v0.7.15 四轮实测 pay.szlcsc.com:基线漏网后仍剩
+        # 3 条同尺寸 200 + 1 条 401 进 sites):≥3 条不同路径同一归一化
+        # 指纹 = 同一张模板页(统一 WAF/登录/错误页)。同一文档多路径对
+        # 侦察零增量,过滤不损失情报;单条/两条相似不动(真同页可存在)
+        groups: dict[tuple, list[int]] = {}
+        for i, r in enumerate(valid):
+            nh = r.get("body_norm_hash") or ""
+            if nh:
+                groups.setdefault((r.get("status"), nh), []).append(i)
+        tpl_ids = {i for idxs in groups.values() if len(idxs) >= 3 for i in idxs}
+        template_group_rows = len(tpl_ids)
+        if tpl_ids:
+            valid = [r for i, r in enumerate(valid) if i not in tpl_ids]
+            log.info(f"dirscan {target}: filtered {template_group_rows} "
+                     f"template-group responses (>=3 paths same fingerprint)")
+
+        # sites 只存真实可达内容(2xx/3xx):405(WAF 方法噪声)/401/403
+        # 是保护响应,进 sites 是脏数据(四轮实测 sites 表混入 405/401);
+        # 401/403 仍以 "Path protected" info finding 留痕,可见性在 findings
+        site_rows = [r for r in valid if (r.get("status") or 0) < 400]
+
         # 端口从 target 实际取,别硬编码 80/443(自定义端口会记错)
         from urllib.parse import urlparse
         parsed = urlparse(target if "//" in target else f"http://{target}")
@@ -124,7 +145,7 @@ class DirscanModule(BaseModule):
         port = parsed.port or (443 if scheme == "https" else 80)
         host = parsed.hostname or target
 
-        for r in valid:
+        for r in site_rows:
             self.storage.add_site(
                 task_id=self.task_id,
                 url=r["url"],
@@ -177,6 +198,8 @@ class DirscanModule(BaseModule):
                 "scanned_paths": len(paths),
                 "interesting": sum(1 for r in valid if r.get("interesting")),
                 "catch_all_filtered": len(catch_all_rows),
+                "template_group_filtered": template_group_rows,
+                "sites_added": len(site_rows),
             }
         )
 
