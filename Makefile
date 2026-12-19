@@ -1,11 +1,11 @@
 .PHONY: help install test test1 test2 test3 test-edge test-concurrency test-fixes test-capabilities test-resources clean run query stats version tools correlate monitor risk tui all-in-one
 
 	help:
-	@echo "arl-lite Makefile v0.7.15"
+	@echo "arl-lite Makefile v0.7.16"
 	@echo ""
 	@echo "  make install        安装 arl-lite 本体"
-	@echo "  make test           跑全部 21 套测试(phase1-7 + fixes + capabilities"
-	@echo "                      + resources + edge + concurrency + v0712-v0715)"
+	@echo "  make test           跑全部 22 套测试(phase1-7 + fixes + capabilities"
+	@echo "                      + resources + edge + concurrency + v0712-v0716)"
 	@echo "  make test1          Phase 1 基础测试"
 	@echo "  make test2          Phase 2 集成测试(需网络)"
 	@echo "  make test3          Phase 3 关联/监控/调度/TUI/风险"
@@ -15,6 +15,7 @@
 	@echo "  make test-v0713    v0.7.13 实测优化回归(流式关联/归一化基线/节流/竞速)"
 	@echo "  make test-v0714    v0.7.14 实测修复回归(www 回退/whois 注册域/黑洞裁剪)"
 	@echo "  make test-v0715    v0.7.15 实测修复回归(httpx 观测口径/sites 噪声/nuclei env)"
+	@echo "  make test-v0716    v0.7.16 实测修复回归(hosts/scope/内存预算/限速/matcher)"
 	@echo "  make test-fixes     bug 回归(外部审查确认项)"
 	@echo "  make test-capabilities  能力包(crawler/tls/takeover/exposure,109 检查)"
 	@echo "  make test-resources 资源档位/看门狗/robots/品牌"
@@ -25,7 +26,7 @@
 install:
 	bash install.sh
 
-test: test1 test2 test3 test4 test5 test6 test7 test-fixes test-capabilities test-resources test-edge test-concurrency test-v0712 test-v0713 test-v0714 test-v0715
+test: test1 test2 test3 test4 test5 test6 test7 test-fixes test-capabilities test-resources test-edge test-concurrency test-v0712 test-v0713 test-v0714 test-v0715 test-v0716
 
 test-v0712:
 	PYTHONPATH=. python3 tests/test_v07_12.py
@@ -38,6 +39,9 @@ test-v0714:
 
 test-v0715:
 	PYTHONPATH=. python3 tests/test_v07_15.py
+
+test-v0716:
+	PYTHONPATH=. python3 tests/test_v07_16.py
 
 test-fixes:
 	PYTHONPATH=. python3 tests/test_fixes.py

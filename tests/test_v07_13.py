@@ -403,18 +403,20 @@ def test_profile_auto():
     print("\n[Test 7] profile 按内存自动选档")
     from arl_lite.core import profiles as P
 
-    orig = P.detect_mem_total_mb
+    # v0.7.16 起自动档依据 detect_memory_budget_mb(= min 总内存/cgroup/可用),
+    # 桩点随之迁移;档位映射语义不变
+    orig = P.detect_memory_budget_mb
     try:
-        P.detect_mem_total_mb = lambda: 1638
+        P.detect_memory_budget_mb = lambda: 1638
         assert P.get_profile(None).name == "vps"
-        P.detect_mem_total_mb = lambda: 900
+        P.detect_memory_budget_mb = lambda: 900
         assert P.get_profile(None).name == "edge"
-        P.detect_mem_total_mb = lambda: 4096
+        P.detect_memory_budget_mb = lambda: 4096
         assert P.get_profile(None).name == "default"
-        P.detect_mem_total_mb = lambda: None
+        P.detect_memory_budget_mb = lambda: None
         assert P.get_profile(None).name == "default"
     finally:
-        P.detect_mem_total_mb = orig
+        P.detect_memory_budget_mb = orig
     assert P.get_profile("edge").name == "edge"  # 显式指定不受自动档影响
     ok("1.6GiB→vps / <1GiB→edge / ≥2GiB→default / 读不到→default;显式指定优先")
 

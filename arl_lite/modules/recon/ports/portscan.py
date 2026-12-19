@@ -91,6 +91,23 @@ class PortscanModule(BaseModule):
         # resolve_host 域名分支走 getaddrinfo(阻塞数秒)、check_nmap 走
         # subprocess(--version,最长 5s):都入线程,事件循环不冻结
         hosts = await asyncio.to_thread(resolve_host, target)
+
+        # hosts 表激活(v0.7.16 四轮实测 P2:add_host 有定义零调用者):
+        # 这里是最权威的解析点,域名↔IP 关系落库。CIDR 目标跳过(展开的
+        # 成员 IP 不是"解析关系",写满 hosts 是噪声);裸 IP 记自身
+        if hosts and "/" not in target:
+            try:
+                try:
+                    ipaddress.ip_address(target)
+                    host_ip = target
+                except ValueError:
+                    host_ip = hosts[0]
+                self.storage.add_host(
+                    task_id=self.task_id, host=target, ip=host_ip,
+                    source=self.name, confidence=70)
+            except ValueError:
+                pass  # 超长/非法输入不挡扫描主流程
+
         if not hosts:
             return ModuleResult(
                 success=False, target=target, found=0,

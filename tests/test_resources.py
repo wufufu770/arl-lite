@@ -74,23 +74,23 @@ def test_profiles_spec():
     assert PROFILES["edge"].nuclei_default is False
     ok("edge: mmap 关 + nuclei 子进程默认关")
 
-    # get_profile 边界。None/'' 自 v0.7.13 起按宿主内存自动选档,
-    # 断言必须打内存桩确定化——不能依赖宿主机真实 RAM(实测:8GB 开发机
-    # 全绿、1.6GiB 测试机落 vps 直接红灯,见三轮实测报告第 1 条)
+    # get_profile 边界。None/'' 自 v0.7.13 起按内存自动选档(v0.7.16 起
+    # 预算 = min(MemTotal, cgroup, MemAvailable)),断言打预算桩确定化,
+    # 不依赖宿主机真实内存(实测:8GB 开发机全绿、1.6GiB 测试机落 vps 红灯)
     from arl_lite.core import profiles as _pm
-    _orig_detect = _pm.detect_mem_total_mb
+    _orig_detect = _pm.detect_memory_budget_mb
     try:
         for _mb, _want in ((8192, "default"), (1536, "vps"), (512, "edge")):
-            _pm.detect_mem_total_mb = lambda mb=_mb: mb
+            _pm.detect_memory_budget_mb = lambda mb=_mb: mb
             got = get_profile(None)
-            assert got.name == _want, f"MemTotal={_mb}MB: {got.name} != {_want}"
+            assert got.name == _want, f"budget={_mb}MB: {got.name} != {_want}"
             got2 = get_profile("")
             assert got2 is got, f"'' 与 None 应同走自动档: {got2.name} != {got.name}"
         # 读不到内存(非 Linux/容器)→ default 兜底
-        _pm.detect_mem_total_mb = lambda: None
+        _pm.detect_memory_budget_mb = lambda: None
         assert get_profile(None) is PROFILES["default"], "detect=None 应兜底 default"
     finally:
-        _pm.detect_mem_total_mb = _orig_detect
+        _pm.detect_memory_budget_mb = _orig_detect
     try:
         get_profile("nope")
         fail("未知名应 ValueError")

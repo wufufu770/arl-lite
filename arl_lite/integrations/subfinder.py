@@ -14,6 +14,7 @@ subfinder 是 ProjectDiscovery 出品的子域枚举工具,聚合 30+ 数据源�
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import asyncio
 import logging
@@ -77,6 +78,14 @@ async def run_subfinder(
         cmd.append("-all")
     if sources:
         cmd.extend(["-sources", ",".join(sources)])
+    # 限速 opt-in(v0.7.16 四轮实测 P2:限速此前只覆盖 nuclei/dirscan):
+    # 设 ARL_SUBFINDER_RATE_LIMIT 才透传 -rl(请求/秒)。不默认开——
+    # 旧版 subfinder 不识别该旗标会进程失败并如实上报,强制默认开等于
+    # 把"工具缺失"和"配置错误"混在一起
+    rl = os.environ.get("ARL_SUBFINDER_RATE_LIMIT", "").strip()
+    if rl.isdigit() and int(rl) > 0:
+        cmd.extend(["-rl", str(int(rl))])
+        log.info(f"subfinder rate limit: {rl} req/s (ARL_SUBFINDER_RATE_LIMIT)")
 
     log.debug(f"subfinder cmd: {' '.join(cmd)}")
 

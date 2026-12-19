@@ -83,6 +83,16 @@ class DNSModule(BaseModule):
                     severity="info",
                     source=self.name,
                 )
+            # hosts 表激活(v0.7.16):A 记录是域名↔IP 的最直接证据,
+            # 多条 A 记录时 host 行取末条(upsert 同 host 刷新);
+            # 完整逐记录关系仍在 dns_a findings 里
+            try:
+                self.storage.add_host(
+                    task_id=self.task_id, host=target_domain,
+                    ip=result["A"][-1]["value"], source=self.name,
+                    confidence=70)
+            except (ValueError, KeyError, TypeError):
+                pass  # 解析结果畸形不挡其余记录入库
         if result.get("AAAA"):
             for r in result["AAAA"]:
                 self.storage.add_finding(
@@ -95,6 +105,13 @@ class DNSModule(BaseModule):
                     severity="info",
                     source=self.name,
                 )
+            try:
+                self.storage.add_host(
+                    task_id=self.task_id, host=target_domain,
+                    ip=result["AAAA"][-1]["value"], source=self.name,
+                    confidence=70)
+            except (ValueError, KeyError, TypeError):
+                pass
         if result.get("MX"):
             for r in result["MX"]:
                 pref = r.get("preference", "?")

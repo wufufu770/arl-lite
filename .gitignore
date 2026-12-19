@@ -10,3 +10,7 @@ cli_test_report*.html
 *.tar.gz
 *_export.json
 recon_results/recon_results_*/
+
+# 一次性压测/验证脚本产物(10 万级流式取证曾误落仓库内被 git add -A 带入)
+x/
+bulk_*/

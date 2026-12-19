@@ -2,7 +2,7 @@
 
 > **Litehouse 轻灯塔** — 灯塔 ARL 资产侦察系统的**降级增强版** — 2G 内存友好、最低 128MB 可跑,CLI + TUI,单用户长期资产侦察
 
-[![Version](https://img.shields.io/badge/version-0.7.15-blue)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.16-blue)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero Deps](https://img.shields.io/badge/pip_dependencies-0-green)](pyproject.toml)
@@ -37,7 +37,7 @@ ARL(灯塔 Asset Reconnaissance Lighthouse)是国内流行的红队资产侦察�
 | **零假数据** | 失败 = `ok=False, error_type=network/rate_limit/auth` | ✓ |
 | **零外部 pip 依赖** | 纯 stdlib,内存 35 MB,2G 机器直接跑 | ✓ |
 
-## 架构 (v0.7.15)
+## 架构 (v0.7.16)
 
 ```
 arl-lite (Litehouse 轻灯塔)
@@ -395,6 +395,38 @@ edge     档  128MB/1核: PASS   峰值 RSS 38MB(地址空间 53MB)
 - 4 个 provider 协议不复杂,各 30 行 stdlib
 - 完全控制 timeout / retry / error mapping
 
+## v0.7.16:第五轮实测修复(5 项,状态清单 P2/P3)
+
+- **hosts 死表激活**:`storage.add_host` 有定义但全仓库 0 调用者,stats
+  hosts 恒 0、query hosts 永远为空。三个产出端接线:① task_runner 解析点
+  (主动模块解析出的域名↔IP,含 www 回退目标);② portscan 解析点(域名
+  取解析 IP,裸 IP 自记,CIDR 目标跳过——展开成员不是解析关系);③ dns
+  模块 A/AAAA 记录(多记录取末条 upsert,逐记录关系仍留在 dns_a/dns_aaaa
+  findings)。hosts 行存主解析,多 IP 细节仍在 ports/sites 各行
+- **profile 预算检测**:只看 MemTotal 漏 cgroup 限额(宿主 8GB、容器限
+  512MB 时按 8GB 选 default 必 OOM)与当前可用量(1.6GiB 总内存/400MB
+  可用的机器按总量选 vps 仍偏激进)。预算 = min(MemTotal, cgroup
+  memory.max[v2]/limit_in_bytes[v1], MemAvailable),三者读不到的跳过,
+  全读不到 → default 兜底。容器/低可用机器自动落 edge
+- **scope 白名单**:此前传什么扫什么,授权只靠 workspace 命名与日志。
+  `--scope example.com,10.0.0.0/8` 或 `ARL_SCOPE` 环境变量(未指定 CLI
+  时回落 env;两者都空则不校验并如实提示)。匹配:域名精确/子域后缀,
+  IP 精确,CIDR 包含,IPv6;URL/host:port 归一到裸 host 再匹配;域名
+  目标只对域名条目匹配(互不串)。出界目标拒扫:模块一个不跑,任务记
+  FAILED 留审计,CLI exit 1。诚实声明:scope 是授权声明,不做 DNS/WHOIS
+  归属判断
+- **subfinder 限速 opt-in**:`ARL_SUBFINDER_RATE_LIMIT` 设定后透传
+  subfinder `-rl`(请求/秒)。不默认开——旧版二进制不识别该旗标会进程
+  失败,强制默认开等于把"工具缺失"和"配置错误"混在一起;非法/非正值
+  忽略。httpx/portscan 并发已由 profile 档位约束
+- **nuclei matcher 级去重**:findings 去重键是 target|finding_type|title,
+  同模板同目标的多个 matcher 曾共用标题被合并成 1 条(实测 3 匹配入库
+  1)。matcher-name 与模板名不同时追加进 title,3 匹配 → 3 条;同一
+  matcher 的重复命中仍照常去重
+
+回归:tests/test_v07_16.py(18 checks,全离线:monkeypatch + 本地
+portscan 快扫)。
+
 ## v0.7.15:第四轮实测修复(3 项,v0.7.14 状态清单)
 
 - **httpx 部分成功不再标源失败(修单源 exit 1)**:8443 黑洞端口超时会
@@ -588,6 +620,10 @@ socket/refused 端口/live HTTP 服务器)。
   `ARL_NUCLEI_RATE_LIMIT`/`ARL_NUCLEI_CONCURRENCY` 覆盖 -rl/-c(默认 20/10)
 - **httpx 黑洞端口墙钟 ≈ 单次 timeout**:超时端口记 UNKNOWN 观测不标源
   失败,但等不来响应的等待时间无法在客户端消除
+- **hosts 表存主解析**:域名多 IP 时 host 行 upsert 末条/首选,逐 IP 细节
+  看 ports/sites 各行与 dns_a/dns_aaaa findings
+- **scope 匹配是后缀/包含语义**:域名条目匹配精确或子域(`.example.com`
+  结尾),不做 DNS/WHOIS 归属校验——授权边界由使用者声明
 - **GitHub 搜索**无 token 时 60 req/h,有 token 5000 req/h
 - **AI 集成**不持久化对话历史(每次 stateless)
 - **批量入库**目前 6 表,其他表仍需逐行
@@ -614,10 +650,11 @@ test_v07_12.py          catch-all 基线/whois 链/scheme/TLS 降级 ★ v0.7.12
 test_v07_13.py          流式关联/归一化基线/节流/竞速/自动档   ★ v0.7.13
 test_v07_14.py          www 回退/whois 注册域回退/黑洞裁剪     ★ v0.7.14
 test_v07_15.py          httpx 观测口径/sites 噪声/nuclei env   ★ v0.7.15
+test_v07_16.py          hosts 接线/scope 白名单/内存预算/限速/matcher ★ v0.7.16
 test_edge.py            边界
 test_concurrency.py     并发 + 隔离
 
-21 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
+22 套件全部通过(fails=0);bug audit history: 39 真 bug + 外部审查 ARL-01..06 全部修
 ```
 
 ## Roadmap (2026-09 调研结论)

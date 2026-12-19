@@ -19,6 +19,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -251,12 +252,17 @@ def cmd_run(args) -> int:
           f" 端口并发 {profile.port_concurrency}, 爬虫 {profile.crawler_max_pages} 页,"
           f" SQLite cache {profile.sqlite_cache_kb}KB/mmap {profile.sqlite_mmap_mb}MB)")
     print()
+    _scope = (getattr(args, "scope", None) or os.environ.get("ARL_SCOPE", "")).strip()
+    if not _scope:
+        print("[i] 未配置 scope 白名单(--scope / ARL_SCOPE):目标不做授权校验,"
+              "请确保目标在授权范围内")
 
     async def _go():
         return await runner.run(
             target=args.target,
             modules=modules,
             preset=args.preset,
+            scope=_scope or None,
         )
 
     try:
@@ -1136,6 +1142,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("-p", "--preset", help="preset 名(Phase 2 实现)")
     pr.add_argument("--profile", choices=["default", "vps", "edge"], default=None,
                     help="资源档位: default(≥1.5GB)/vps(512MB~1.5GB)/edge(128MB 小机)")
+    pr.add_argument("--scope", default=None,
+                    help="范围白名单(逗号分隔域名/IP/CIDR,如 example.com,10.0.0.0/8);"
+                         "未指定时回落 ARL_SCOPE 环境变量,出界目标拒扫并记 FAILED")
     pr.add_argument("-w", "--workspace", help="工作空间名(可放在 run 后面,等同于全局 --workspace)", default="default")
     pr.set_defaults(func=cmd_run)
 

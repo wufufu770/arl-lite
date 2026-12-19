@@ -6,6 +6,7 @@ Phase 1 实现,够用就好,不引入 Celery/Redis。
 """
 from __future__ import annotations
 
+import os
 import time
 import json
 import socket
@@ -18,6 +19,7 @@ from datetime import datetime
 from .base_module import BaseModule, ModuleResult, SourceResult
 from .profiles import ResourceProfile, get_profile
 from .resource_guard import ResourceGuard
+from .scope import check_scope
 from ..db.storage import Storage
 from ..modules.registry import discover_modules
 
@@ -31,6 +33,20 @@ def _resolves(host: str) -> bool:
         return True
     except socket.gaierror:
         return False
+
+
+def resolve_host_ips(host: str) -> list[str]:
+    """host 的去重 A/AAAA 地址列表;解析失败返回 [](调用方负责入线程)"""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        return []
+    ips: list[str] = []
+    for info in infos:
+        ip = str(info[4][0])
+        if ip not in ips:
+            ips.append(ip)
+    return ips
 
 
 def resolve_active_target(target: str) -> tuple[str, str | None]:
@@ -115,10 +131,11 @@ class TaskRunner:
     async def run(
         self, target: str, modules: list[str] | None = None,
         preset: str | None = None, config: dict | None = None,
+        scope: str | None = None,
     ) -> ModuleResult:
         """Finalize tasks even when setup, persistence or cancellation aborts."""
         try:
-            return await self._run(target, modules, preset, config)
+            return await self._run(target, modules, preset, config, scope)
         except BaseException as exc:
             if self.current_task_id:
                 status = "STOPPED" if self._stop_requested.is_set() or isinstance(exc, asyncio.CancelledError) else "FAILED"
@@ -138,6 +155,7 @@ class TaskRunner:
         modules: list[str] | None = None,
         preset: str | None = None,
         config: dict | None = None,
+        scope: str | None = None,
     ) -> ModuleResult:
         """跑一个任务(Phase 1:串行)
 
@@ -146,6 +164,8 @@ class TaskRunner:
             modules: 模块名列表(如 ["subfinder", "crtsh"])
             preset: preset 名(暂未实现,Phase 2)
             config: 模块配置覆盖
+            scope: 范围白名单(逗号分隔域名/IP/CIDR);None 时回落
+                ARL_SCOPE 环境变量,两者都空则不校验(如实提示)
 
         Returns:
             聚合的 ModuleResult
@@ -155,6 +175,40 @@ class TaskRunner:
         sources_ok = 0
         sources_failed = 0
         all_errors: list[str] = []
+
+        # 0. scope 白名单(v0.7.16 四轮实测 P2):此前传什么扫什么,授权
+        # 只靠 workspace 命名与日志;设了 scope(--scope / ARL_SCOPE)后
+        # 出界目标在派发前被拒,任务记 FAILED 留审计。未配置时如实提示
+        # (不改变行为——工具不假设用户有授权清单)
+        scope_spec = (str(scope) if scope is not None
+                      else os.environ.get("ARL_SCOPE", "")).strip()
+        if scope_spec:
+            allowed, why = check_scope(target, scope_spec)
+            if not allowed:
+                log.warning(f"scope 拒绝目标 {target}: {why}")
+                task_id = self.storage.create_task(
+                    workspace_id=self.workspace_id,
+                    name=f"scan {target}",
+                    target=target,
+                    modules=json.dumps(modules or []),
+                    config=json.dumps(config or {}),
+                    sources_total=sources_total or 1,
+                )
+                self.storage.update_task_status(
+                    task_id, "FAILED", finished_at=datetime.utcnow().isoformat(),
+                    sources_ok=0, sources_failed=sources_total or 1,
+                    error_message=f"scope 拒绝: {why}",
+                )
+                return ModuleResult(
+                    success=False, target=target, found=0,
+                    duration_seconds=time.time() - started,
+                    sources=[SourceResult(ok=False, source="scope",
+                                          error=f"scope 拒绝: {why}",
+                                          error_type="scope")],
+                    errors=[f"scope 拒绝: {why}"],
+                    metadata={"scope_rejected": True, "task_id": task_id},
+                )
+            log.info(f"scope 校验通过: {why}")
 
         # 1. 创建任务记录
         task_id = self.storage.create_task(
@@ -203,6 +257,24 @@ class TaskRunner:
         if any(m.input_type != "domain" for m in selected):
             active_target, fallback_note = await asyncio.to_thread(
                 resolve_active_target, target)
+            # hosts 表激活(v0.7.16 四轮实测 P2:add_host 有定义零调用者,
+            # stats hosts 恒 0):这里是最统一的解析点,域名↔IP 关系落库;
+            # 多 IP 记首个(ports/sites 各有逐 IP 行,host 行取主解析)
+            try:
+                bare = active_target.split("/", 1)[0]
+                if bare and "/" not in target:
+                    ips = await asyncio.to_thread(resolve_host_ips, bare)
+                    if ips:
+                        try:
+                            ipaddress.ip_address(bare)
+                            host_name, host_ip = bare, bare
+                        except ValueError:
+                            host_name, host_ip = bare, ips[0]
+                        self.storage.add_host(
+                            task_id=self.current_task_id, host=host_name,
+                            ip=host_ip, source="dns", confidence=70)
+            except ValueError:
+                pass  # 超长/非法输入不挡扫描主流程(解析错误由模块如实报)
 
         # 记录每个源的状态(并发前后都会写)
         # 这里预占位,结果在并发后写

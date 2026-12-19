@@ -68,6 +68,14 @@ class NucleiModule(BaseModule):
             cve = classification.get("cve-id") if isinstance(classification, dict) else None
             if isinstance(cve, list):
                 cve = ",".join(str(v) for v in cve)
+            # matcher 进 title(v0.7.16 四轮实测 P3):findings 去重键是
+            # target|finding_type|title,同模板同目标的多个 matcher 曾共用
+            # 标题被合并成 1 条(实测 3 匹配只入库 1)。matcher-name 与
+            # 模板名不同时追加,同一 matcher 的重复命中仍照常去重
+            display = str(r.get("name", "?"))
+            matcher = r.get("matcher-name")
+            if matcher and isinstance(matcher, str) and matcher not in display:
+                display = f"{display} [{matcher}]"
             # evidence 只留诊断字段:nuclei v3 JSONL 的 template 字段是
             # 整份模板 YAML(含 base64 payload),全量 dump 再截 500 字符
             # 出来全是碎片(实测反馈);模板本体用 template-id 引用即可
@@ -77,7 +85,7 @@ class NucleiModule(BaseModule):
                 task_id=self.task_id,
                 target=r.get("matched_at", target),
                 finding_type="nuclei_poc" if binary else "builtin_poc",
-                title=f"[{r.get('severity', 'info')}] {r.get('name', '?')}",
+                title=f"[{r.get('severity', 'info')}] {display}",
                 description=r.get("description", ""),
                 evidence=json.dumps(evidence_src, ensure_ascii=False, default=str)[:2000],
                 severity=(r.get("severity", "info")

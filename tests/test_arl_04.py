@@ -107,7 +107,11 @@ class ObservationTests(unittest.TestCase):
             result = asyncio.run(module.run("192.0.2.1", prefer="python"))
         self.assertEqual(result.found, 0)
         self.assertEqual({r["port"]: r["state"] for r in self.storage.query("ports")}, {80: "open", 443: "closed"})
-        self.assertEqual(sorted(o["status"] for o in self.storage.get_run_observations(two)), ["ABSENT", "UNKNOWN"])
+        # v0.7.16 起 hosts 表激活:portscan 裸 IP 目标自记 host 资产,
+        # 按 ARL-04 契约追加一条 host 的 PRESENT 观测;ABSENT/UNKNOWN
+        # (真实关闭/未测出)分开持久化的语义不变
+        self.assertEqual(sorted(o["status"] for o in self.storage.get_run_observations(two)),
+                         ["ABSENT", "PRESENT", "UNKNOWN"])
 
     def test_probe_classifies_refused_as_closed_and_timeout_as_unknown(self):
         # v0.7.9 起 _probe_tcp 线程探测改为 asyncio 非阻塞 connect(scan_tcp),
